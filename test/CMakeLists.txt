@@ -16,7 +16,7 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 
-find_package(Boost CONFIG)
+find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS headers)
 
 add_executable( soupbin_tests
     soupbin_server_tests.cpp
@@ -27,12 +27,12 @@ add_executable( soupbin_tests
 
 target_include_directories(soupbin_tests PRIVATE 
     ../src
-    ${BOOST_LIBRARY_INCLUDES}
 )
 
 target_link_libraries(soupbin_tests 
     GTest::gtest
     GTest::gtest_main
+    Boost::headers
 )
 
 include(GoogleTest)
