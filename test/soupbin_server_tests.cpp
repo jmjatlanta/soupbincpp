@@ -2,6 +2,8 @@
 #include "soup_bin_server.h"
 #include "soup_bin_client.h"
 #include <thread>
+#include <array>
+#include <functional>
 
 class MyConnection : public SoupBinConnection
 {
@@ -164,4 +166,45 @@ TEST(SoupBinServerTests, ServerReconnect)
     // client should only have messages 2 and 3
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     EXPECT_EQ(client->GetCurrentSequenceNo(), 4);
+}
+
+/***
+ * Connect a raw socket to the server, send bytes, and report whether the
+ * server closed the connection within the timeout
+ */
+static bool server_disconnects_after(uint16_t port, const std::vector<unsigned char>& bytes)
+{
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::socket skt(ctx);
+    skt.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), port));
+    boost::asio::write(skt, boost::asio::buffer(bytes));
+
+    bool closed = false;
+    std::array<unsigned char, 256> buf;
+    std::function<void()> read_more = [&]() {
+        skt.async_read_some(boost::asio::buffer(buf), [&](boost::system::error_code ec, std::size_t) {
+            if (ec)
+                closed = true; // eof or reset: the server hung up
+            else
+                read_more(); // ignore heartbeats and keep waiting
+        });
+    };
+    read_more();
+    ctx.run_for(std::chrono::seconds(3));
+    return closed;
+}
+
+TEST(SoupBinServerTests, ZeroLengthHeaderDisconnects)
+{
+    MySoupBinServer server(9012);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // a length of 0 used to underflow to a huge read size
+    EXPECT_TRUE(server_disconnects_after(9012, {0, 0, 'H'}));
+}
+
+TEST(SoupBinServerTests, UnknownPacketTypeDisconnects)
+{
+    MySoupBinServer server(9012);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_TRUE(server_disconnects_after(9012, {0, 1, 'Q'}));
 }

@@ -111,13 +111,15 @@ void SoupBinConnection::do_read_header()
             [this](boost::system::error_code ec, std::size_t length) {
                 if (!ec)
                 {
-                    if (currentIncoming.decode_header())
+                    // an unknown packet type or impossible length means the stream
+                    // can no longer be trusted, so drop the connection
+                    if (currentIncoming.decode_header() && currentIncoming.has_valid_length())
                     {
                         do_read_body();
                     }
                     else
                     {
-                        do_read_header();
+                        close_socket();
                     }
                 }
                 else

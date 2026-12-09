@@ -58,7 +58,7 @@ struct message {
         if (SIZE-3 > 0)
             ::memset( &record[3], 0, SIZE-3 );
     }
-    message(const unsigned char* in) : message_type(in[0])
+    message(const unsigned char* in) : message_type(in[2])
     {
         // calculate the size
         size_t sz = swap_endian_bytes<uint16_t>(*(uint16_t*)&in[0]);
@@ -80,20 +80,13 @@ struct message {
         }
         else
         {
-            //     how many bytes to grab
-            switch(mr.length)
-            {
-                    case 1:
-                        return (int64_t)&record[mr.offset];
-                    case 2:
-                        return (int64_t)swap_endian_bytes<uint16_t>(*(uint16_t*)&record[mr.offset]);
-                    case 4:
-                        return (int64_t)swap_endian_bytes<uint32_t>(*(uint32_t*)&record[mr.offset]);
-                case 8:
-                    return (int64_t)swap_endian_bytes<uint64_t>(*(uint64_t*)&record[mr.offset]);
-                default:
-                    break;
-            }
+            // binary integers are big-endian on the wire
+            if (mr.length == 0 || mr.length > sizeof(uint64_t))
+                return 0;
+            uint64_t val = 0;
+            for(uint8_t i = 0; i < mr.length; ++i)
+                val = (val << 8) | record[mr.offset + i];
+            return (int64_t)val;
         }
         return 0;
     }
@@ -108,24 +101,12 @@ struct message {
         }
         else
         {
-            int64_t tmp = 0;
-            switch(mr.length)
-            {
-                case 1:
-                    break;
-                case 2:
-                    tmp = swap_endian_bytes<uint16_t>(in);
-                    break;
-                case 4:
-                    tmp = swap_endian_bytes<uint32_t>(in);
-                    break;
-                case 8:
-                    tmp = swap_endian_bytes<uint64_t>(in);
-                    break;
-                default:
-                    break;
-            }
-            memcpy(&record[mr.offset], &in, mr.length);
+            // binary integers are big-endian on the wire
+            if (mr.length == 0 || mr.length > sizeof(uint64_t))
+                return;
+            uint64_t val = (uint64_t)in;
+            for(uint8_t i = 0; i < mr.length; ++i)
+                record[mr.offset + mr.length - 1 - i] = (unsigned char)(val >> (8 * i));
         }
     }
     void set_string(const message_record& mr, const std::string& in)
@@ -203,12 +184,26 @@ struct incoming_message
     }
     unsigned char* data() { return &buffer[0]; }
     unsigned char* body() { return &buffer[3]; }
-    size_t body_length() { uint16_t val; memcpy(&val, buffer, sizeof(val)); return swap_endian_bytes<uint16_t>(val)-1; }
+    /***
+     * @returns the length field of the header (the number of bytes following the 2 byte length)
+     */
+    size_t packet_length() const { return ((size_t)buffer[0] << 8) | buffer[1]; }
+    /***
+     * The length must at least cover the packet type byte. Any 16 bit length
+     * fits in the buffer, which is sized for the largest possible packet.
+     * @returns true if the length in the header can be read safely
+     */
+    bool has_valid_length() const { return packet_length() >= 1; }
+    /***
+     * @returns the number of bytes after the 3 byte header, or 0 if the length is invalid
+     */
+    size_t body_length() const { return has_valid_length() ? packet_length() - 1 : 0; }
     void clean() { memset(&buffer[0], 0, max_length); }
-    
+
+    // 2 bytes of length plus the largest value a 16 bit length can hold
+    static constexpr size_t max_length = 2 + 0xFFFF;
+
     private:
-    static const size_t max_length = 65535;
-    size_t curr_length = 0;
     unsigned char buffer[max_length];
 };
 
