@@ -4,6 +4,7 @@
 #include <thread>
 #include <array>
 #include <functional>
+#include <future>
 
 class MyConnection : public SoupBinConnection
 {
@@ -12,74 +13,90 @@ class MyConnection : public SoupBinConnection
     MyConnection(const std::string& url, const std::string& username, const std::string& password, 
             const std::string& sessionId, uint64_t seqNum) 
             : SoupBinConnection(url, username, password, sessionId, seqNum) {}
-    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat& in) override
+    // the on_* callbacks run on the io thread, the getters on the test thread
+    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) override
     {
         numClientHeartbeats++;
     }
-    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat& in) override
+    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) override
     {
         numServerHeartbeats++;
     }
     virtual void on_login_accepted(const soupbintcp::login_accepted& in) override
     {
         nextSeq = in.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
-        sessionId = in.get_string(soupbintcp::login_accepted::SESSION);
+        set_session_id(in.get_string(soupbintcp::login_accepted::SESSION));
     }
     void on_sequenced_data(const soupbintcp::sequenced_data& in) override
     {
         uint64_t seq = get_next_seq();
-        messages.emplace(seq, in.get_message());
+        std::scoped_lock lock(receivedMutex);
+        received.emplace(seq, in.get_message());
     }
-    uint32_t numClientHeartbeats = 0;
-    uint32_t numServerHeartbeats = 0;
-    std::unordered_map<uint64_t, std::vector<unsigned char>> messages;
+    std::unordered_map<uint64_t, std::vector<unsigned char>> GetReceived()
+    {
+        std::scoped_lock lock(receivedMutex);
+        return received;
+    }
+    std::atomic<uint32_t> numClientHeartbeats = 0;
+    std::atomic<uint32_t> numServerHeartbeats = 0;
+    private:
+    std::mutex receivedMutex;
+    std::unordered_map<uint64_t, std::vector<unsigned char>> received;
 };
 
 class MySoupBinServer : public SoupBinServer<MyConnection>
 {
     public:
-    MySoupBinServer(uint32_t port) : SoupBinServer(port)
+    // port 0 lets the OS pick a free port, see port()
+    MySoupBinServer(uint32_t port = 0) : SoupBinServer(port)
     {
     }
     uint32_t GetNumClientHeartbeats()
     {
-        uint32_t total = 0;
-        for(auto c : connections)
-            total += c->numClientHeartbeats;
-        return total;
+        return with_connections([](const auto& conns) {
+            uint32_t total = 0;
+            for(auto& c : conns)
+                total += c->numClientHeartbeats;
+            return total;
+        });
     }
     uint32_t GetNumServerHeartbeats()
     {
-        uint32_t total = 0;
-        for(auto c : connections)
-            total += c->numServerHeartbeats;
-        return total;
+        return with_connections([](const auto& conns) {
+            uint32_t total = 0;
+            for(auto& c : conns)
+                total += c->numServerHeartbeats;
+            return total;
+        });
     }
+    std::string Address() { return "127.0.0.1:" + std::to_string(port()); }
 };
 class MySoupBinClient
 {
     public:
     MySoupBinClient(const std::string& url, const std::string& user, const std::string& pw, const std::string& sessionId = "", uint64_t nextSeqNum = 0)
-            : connection(url, user, pw, sessionId, nextSeqNum)
+            : client(url, user, pw, sessionId, nextSeqNum)
     {
     }
     uint32_t GetNumClientHeartbeats()
     {
-        return connection.numClientHeartbeats;
+        return client.connection().numClientHeartbeats;
     }
     uint32_t GetNumServerHeartbeats()
     {
-        return connection.numServerHeartbeats;
+        return client.connection().numServerHeartbeats;
     }
-    uint64_t GetCurrentSequenceNo() { return connection.get_next_seq(false); }
-    std::string GetSessionId() { return connection.get_session_id(); }
+    uint64_t GetCurrentSequenceNo() { return client.connection().get_next_seq(false); }
+    std::string GetSessionId() { return client.connection().get_session_id(); }
     std::string GetMessage(uint64_t msgNo) 
     { 
-        std::vector<unsigned char> vec = connection.messages[msgNo]; 
+        auto msgs = client.connection().GetReceived();
+        std::vector<unsigned char> vec = msgs[msgNo];
         return std::string(vec.begin(), vec.end()); 
     } 
-    std::unordered_map<uint64_t, std::vector<unsigned char> > GetMessages() { return connection.messages; }
-    MyConnection connection;
+    std::unordered_map<uint64_t, std::vector<unsigned char> > GetMessages() { return client.connection().GetReceived(); }
+    SoupBinClient<MyConnection> client;
 };
 
 
@@ -96,7 +113,7 @@ TEST(SoupBinServerTests, timer)
         {
             numFires++;
         }
-        uint16_t numFires = 0;
+        std::atomic<uint16_t> numFires = 0;
         Timer timer;
     };
 
@@ -104,7 +121,6 @@ TEST(SoupBinServerTests, timer)
     // check the timer, it should not have gone off
     EXPECT_EQ(myClass.numFires, 0);
     // wait for half of the timeout and then reset
-    uint64_t start = Timer::get_time();
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     EXPECT_EQ(myClass.numFires, 0);
     myClass.timer.reset();
@@ -118,15 +134,15 @@ TEST(SoupBinServerTests, timer)
 
 TEST(SoupBinServerTests, ServerStartStop)
 {
-    MySoupBinServer server(9012);
+    MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::seconds(2));
 }
 
 TEST(SoupBinServerTests, OneClient)
 {
-    MySoupBinServer server(9012);
+    MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    MySoupBinClient client("127.0.0.1:9012", "test1", "password");
+    MySoupBinClient client(server.Address(), "test1", "password");
     // wait 1.5 seconds
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     // we should have sent 1 heartbeat request and received 1 heartbeat response
@@ -140,32 +156,76 @@ TEST(SoupBinServerTests, OneClient)
 
 TEST(SoupBinServerTests, ServerReconnect)
 {
-    MySoupBinServer server(9012);
+    MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    std::shared_ptr<MySoupBinClient> client = std::make_shared<MySoupBinClient>("127.0.0.1:9012", "test1", "password");
+    std::shared_ptr<MySoupBinClient> client = std::make_shared<MySoupBinClient>(server.Address(), "test1", "password");
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     // send sequenced packets to the client
     for(int i = 0; i < 3; ++i)
     {
         std::string msg = "Hello" + std::to_string(i);
-        soupbintcp::sequenced_data data;
-        data.set_message(std::vector<unsigned char>(msg.begin(), msg.end()));
-        server.send_sequenced(data.get_record_as_vec());
+        server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // client should have 3 messages
     auto msgs = client->GetMessages();
     EXPECT_EQ(msgs.size(), 3);
+    EXPECT_EQ(client->GetMessage(1), "Hello0");
+    EXPECT_EQ(client->GetMessage(3), "Hello2");
     // next sequence number should be 4
     uint64_t nextSequenceNo = client->GetCurrentSequenceNo();
     EXPECT_EQ(nextSequenceNo, 4);
     // disconnect abruptly and ask for messages from 2
     std::string sessionId = client->GetSessionId();
-    client = std::make_shared<MySoupBinClient>("127.0.0.1:9012", "test1", "password", sessionId, 2);
+    client = std::make_shared<MySoupBinClient>(server.Address(), "test1", "password", sessionId, 2);
     // client should only have messages 2 and 3
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     EXPECT_EQ(client->GetCurrentSequenceNo(), 4);
+    msgs = client->GetMessages();
+    EXPECT_EQ(msgs.size(), 2);
+    EXPECT_EQ(client->GetMessage(2), "Hello1");
+    EXPECT_EQ(client->GetMessage(3), "Hello2");
+}
+
+TEST(SoupBinServerTests, ReplayAndLiveMessagesStayInOrder)
+{
+    MySoupBinServer server;
+    auto send = [&server](int i) {
+        std::string msg = "Msg" + std::to_string(i);
+        server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
+    };
+    // messages sent before the client exists must be replayed
+    for(int i = 1; i <= 50; ++i)
+        send(i);
+    // log in asking for everything while the server keeps sending
+    MySoupBinClient client(server.Address(), "test1", "password", "", 1);
+    for(int i = 51; i <= 100; ++i)
+        send(i);
+    for(int tries = 0; tries < 100 && client.GetMessages().size() < 100; ++tries)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // every message exactly once, in sequence order
+    ASSERT_EQ(client.GetMessages().size(), 100u);
+    for(int i = 1; i <= 100; ++i)
+        EXPECT_EQ(client.GetMessage(i), "Msg" + std::to_string(i));
+}
+
+TEST(SoupBinServerTests, ServerShutsDownWithClientConnected)
+{
+    auto server = std::make_unique<MySoupBinServer>();
+    MySoupBinClient client(server->Address(), "test1", "password");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // destroy the server on another thread so a hang fails the test instead of blocking it
+    std::promise<void> done;
+    auto finished = done.get_future();
+    std::thread destroyer([&server, &done]() { server.reset(); done.set_value(); });
+    if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+    {
+        destroyer.detach();
+        server.release(); // deliberately leaked: it is stuck in its destructor
+        FAIL() << "server destructor hung with a client connected";
+    }
+    destroyer.join();
 }
 
 /***
@@ -196,15 +256,15 @@ static bool server_disconnects_after(uint16_t port, const std::vector<unsigned c
 
 TEST(SoupBinServerTests, ZeroLengthHeaderDisconnects)
 {
-    MySoupBinServer server(9012);
+    MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     // a length of 0 used to underflow to a huge read size
-    EXPECT_TRUE(server_disconnects_after(9012, {0, 0, 'H'}));
+    EXPECT_TRUE(server_disconnects_after(server.port(), {0, 0, 'H'}));
 }
 
 TEST(SoupBinServerTests, UnknownPacketTypeDisconnects)
 {
-    MySoupBinServer server(9012);
+    MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_TRUE(server_disconnects_after(9012, {0, 1, 'Q'}));
+    EXPECT_TRUE(server_disconnects_after(server.port(), {0, 1, 'Q'}));
 }

@@ -5,7 +5,10 @@
 #include <unordered_map>
 #include <atomic>
 #include <deque>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <boost/asio.hpp>
 
 class SoupBinConnection;
@@ -13,11 +16,25 @@ class SoupBinConnection;
 class MessageRepeater
 {
     public:
+    virtual ~MessageRepeater() = default;
+    /***
+     * Called when a client has logged in. Queues any stored messages from startPos onward,
+     * then starts sending new sequenced messages to the connection.
+     * @param conn the connection that logged in
+     * @param startPos the first sequence number to replay, or 0 for no replay
+     */
     virtual void repeat_from(SoupBinConnection* conn, uint64_t startPos) = 0;
 };
 
 /***
  * Represents a connected client or server
+ *
+ * Threading: every socket operation and every on_* callback runs on this connection's strand.
+ * The public send methods may be called from any thread; they post their work to the strand.
+ *
+ * Lifetime: nothing runs until start() is called, and stop() must be called before a derived
+ * class is destroyed, because both start threads that call virtual functions. SoupBinServer
+ * does this for the connections it accepts, and SoupBinClient does it for a client connection.
 */
 class SoupBinConnection : public TimerListener
 {
@@ -40,13 +57,29 @@ class SoupBinConnection : public TimerListener
     SoupBinConnection(const std::string& url, const std::string& username, const std::string& password,
             const std::string& sessionId = "", uint64_t nextSequenceNo = 0);
     /***
-     * A connection from a client (this ctor used by a server
+     * A connection from a client (this ctor used by a server).
+     * The server must stop its io_context before stopping or destroying the connection.
      * @param skt the socket of the connection
      * @param parent the parent that implements the MessageRepeater interface
      */
     SoupBinConnection(boost::asio::ip::tcp::socket skt, MessageRepeater* parent);
 
-    ~SoupBinConnection();
+    virtual ~SoupBinConnection();
+    
+    /****
+     * @brief begin connecting (client) or reading (server), and start the heartbeat timer.
+     * Call once, after the object is fully constructed.
+     */
+    void start();
+
+    /****
+     * @brief stop the heartbeat timer and the io thread (client), then close the socket.
+     * Call before the most derived object is destroyed. Safe to call more than once.
+     * For a server side connection, the server's io thread must already be stopped.
+     */
+    void stop();
+    SoupBinConnection(const SoupBinConnection&) = delete;
+    SoupBinConnection& operator=(const SoupBinConnection&) = delete;
 
     /***
      * Stores message for repeats, plus sends it
@@ -76,53 +109,66 @@ class SoupBinConnection : public TimerListener
     /*****
      * @returns the session id for this object
     */
-    std::string get_session_id() { return sessionId; }
+    std::string get_session_id() const;
 
     /****
-     * @brief Called when a timer expires
+     * @brief Called on the timer thread when the heartbeat timer expires
      * @param msSince timer milliseconds since the start of the timer
     */
     virtual void OnTimer(uint64_t msSince) override;
 
+    /****
+     * @brief close the connection. Safe to call from any thread.
+     */
+    void close();
+
+    bool is_connected() const { return status == Status::CONNECTED; }
+
     public:
-    Status status = Status::CONNECTING;
+    std::atomic<Status> status = Status::CONNECTING;
 
     protected:
-    // these are called when messages come in
-    virtual void on_debug(const soupbintcp::debug_packet& in) {}
-    virtual void on_login_accepted(const soupbintcp::login_accepted& in) { status = Status::CONNECTED; }
-    virtual void on_login_rejected(const soupbintcp::login_rejected& in) {}
-    virtual void on_sequenced_data(const soupbintcp::sequenced_data& in) {}
-    virtual void on_unsequenced_data(const soupbintcp::unsequenced_data&  in) {}
+    // these are called on the strand when messages come in
+    virtual void on_debug(const soupbintcp::debug_packet&) {}
+    virtual void on_login_accepted(const soupbintcp::login_accepted&) { status = Status::CONNECTED; }
+    virtual void on_login_rejected(const soupbintcp::login_rejected&) {}
+    virtual void on_sequenced_data(const soupbintcp::sequenced_data&) {}
+    virtual void on_unsequenced_data(const soupbintcp::unsequenced_data&) {}
     virtual void on_login_request(const soupbintcp::login_request& in);
-    virtual void on_logout_request(const soupbintcp::logout_request& in) {}
-    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat& in) {} 
-    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat& in) {}
-    virtual void on_end_of_session(const soupbintcp::end_of_session& in) {}
+    virtual void on_logout_request(const soupbintcp::logout_request&) {}
+    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) {} 
+    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) {}
+    virtual void on_end_of_session(const soupbintcp::end_of_session&) {}
+    void set_session_id(const std::string& id);
     void send(const std::vector<unsigned char>& bytes);
 
-    // boost asio
+    // boost asio, all called on the strand
     void do_connect(const boost::asio::ip::tcp::resolver::results_type& endpoints);
     void do_read_header();
     void do_read_body();
     void do_write();
+    void queue_write(std::vector<unsigned char> bytes);
     void close_socket();
 
     protected:
     const std::string username;
     const std::string password;
-    std::string sessionId;
-    bool localIsServer = false;
+    const bool localIsServer = false;
     std::atomic<uint64_t> nextSeq = 0;
-    Timer heartbeatTimer; // fires off a heartbeat packet if nothing sent for 1 minute
-    std::unordered_map<uint64_t, std::vector<unsigned char> > messages;
-    boost::asio::io_context io_context;
+    std::unordered_map<uint64_t, std::vector<unsigned char> > messages; // only touched on the strand
+    boost::asio::io_context io_context; // only used by clients, servers share theirs
     boost::asio::ip::tcp::socket skt;
+    boost::asio::strand<boost::asio::any_io_executor> strand;
     std::thread readerThread;
-    bool shuttingDown = false;
-    std::deque<std::vector<unsigned char> > write_msgs;
-    std::deque<std::vector<unsigned char> > read_msgs;
-    soupbintcp::incoming_message currentIncoming;
-    MessageRepeater* parent;
-};
+    std::deque<std::vector<unsigned char> > write_msgs; // only touched on the strand
+    soupbintcp::incoming_message currentIncoming; // only touched on the strand
+    MessageRepeater* parent = nullptr;
 
+    private:
+    std::string host; // client only
+    std::string port; // client only
+    mutable std::mutex sessionIdMutex;
+    std::string sessionId;
+    // declared last so it is destroyed before everything it uses
+    std::optional<Timer> heartbeatTimer; // fires off a heartbeat packet every second, created by start()
+};
