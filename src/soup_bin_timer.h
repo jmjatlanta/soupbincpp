@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <thread>
 #include <condition_variable>
@@ -7,6 +8,10 @@
 class TimerListener
 {
     public:
+    virtual ~TimerListener() = default;
+    /***
+     * Called on the timer's own thread, so implementations must be thread safe
+     */
     virtual void OnTimer(uint64_t msSince) = 0;
 };
 
@@ -15,9 +20,15 @@ class Timer
     public:
     Timer(TimerListener* listener, uint64_t msBeforeFire, uint64_t currentTimeMs);
     ~Timer();
-    void run(); // blocks
+    Timer(const Timer&) = delete;
+    Timer& operator=(const Timer&) = delete;
+
     void reset(); // reset timer
-    void wait_until(uint64_t specifiedTime); // blocks until a specified time
+    /****
+     * @brief stop the timer thread. After this returns the listener will not be called again.
+     * Safe to call more than once, but not from within OnTimer
+     */
+    void stop();
     /****
      * @brief check to see if the timer has expired, does callback if necessary
      * @return true if callback called
@@ -26,12 +37,14 @@ class Timer
     static uint64_t get_time(); // get current time in ms
 
     private:
-    uint64_t lastTimeMs; // the last time we were reset
-    uint64_t msBeforeFire; // how long each wait time should be
+    void run(); // the body of the timer thread
+    void wait_until(uint64_t specifiedTime); // blocks until a specified time or stop()
+
+    std::atomic<uint64_t> lastTimeMs; // the last time we were reset
+    const uint64_t msBeforeFire; // how long each wait time should be
     TimerListener* listener; // the callback
-    std::thread timerThread; // waits and fires the callback
-    bool shuttingDown = false; // shuts down the thread on dtor
+    bool shuttingDown = false; // guarded by cv_mutex
     std::mutex cv_mutex; // a mutex so we can control the condition variable
     std::condition_variable cv; // speeds shutdown
+    std::thread timerThread; // waits and fires the callback, declared last so it starts after the rest
 };
-
