@@ -9,21 +9,6 @@
 
 namespace soupbintcp {
 
-template <typename T>
-T swap_endian_bytes(T in)
-{
-    union
-    {
-        T u;
-        unsigned char u8[sizeof(T)];
-    } source, dest;
-    source.u = in;
-
-    for(size_t k = 0; k < sizeof(T); k++)
-        dest.u8[k] = source.u8[sizeof(T) - k - 1];
-    return dest.u;
-}
-
 struct message_record {
     enum class field_type {
         ALPHA = 0,
@@ -51,8 +36,7 @@ struct message {
             throw std::invalid_argument("Size too big");
         allocated_space = SIZE;
         // set the size to SIZE
-        uint16_t swapped = swap_endian_bytes<uint16_t>(allocated_space-2);
-        ::memcpy( &record[0], &swapped, 2);
+        write_length();
         // set the message type
         record[2] = message_type;
         if (SIZE-3 > 0)
@@ -61,7 +45,7 @@ struct message {
     message(const unsigned char* in) : message_type(in[2])
     {
         // calculate the size
-        size_t sz = swap_endian_bytes<uint16_t>(*(uint16_t*)&in[0]);
+        size_t sz = ((size_t)in[0] << 8) | in[1];
         allocated_space = sz + 2;
         record = (unsigned char*)malloc(allocated_space);
         memcpy(record, in, allocated_space);
@@ -128,9 +112,7 @@ struct message {
         if (allocated_space <= needed_space) {
             record = (unsigned char*)realloc(record, needed_space);
             allocated_space = needed_space;
-            const unsigned char* tmp = (unsigned char*)&allocated_space;
-            uint16_t sz = swap_endian_bytes<uint16_t>(allocated_space - 2);
-            memcpy(record, &sz, 2);
+            write_length();
         }
         if (record != nullptr)
         {
@@ -154,6 +136,15 @@ struct message {
 
     const unsigned char* get_record() const { return record; }
     protected:
+    /***
+     * Write the packet length (everything after the 2 length bytes) big-endian into the record
+     */
+    void write_length()
+    {
+        size_t len = allocated_space - 2;
+        record[0] = (unsigned char)(len >> 8);
+        record[1] = (unsigned char)len;
+    }
     unsigned char *record = nullptr;
     size_t allocated_space = 0;
 };
