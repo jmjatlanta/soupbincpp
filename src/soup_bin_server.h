@@ -1,5 +1,6 @@
 #pragma once
 #include "soup_bin_connection.h"
+#include <algorithm>
 #include <future>
 #include <memory>
 #include <thread>
@@ -13,6 +14,9 @@ class SoupBinLoginVerifier
 {
     public:
     virtual ~SoupBinLoginVerifier() = default;
+    /***
+     * Called on the server's io thread
+     */
     virtual bool IsValid(const std::string& username, const std::string& password) = 0;
 };
 
@@ -33,8 +37,13 @@ template<typename CONNECTION>
 class SoupBinServer
 {
     public:
-    SoupBinServer(int32_t listenPort)
-            : acceptor(io_context, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), listenPort))
+    /***
+     * @param listenPort the port to listen on, or 0 to let the OS pick one (see port())
+     * @param sessionId the session clients log in to, at most 10 characters
+     */
+    explicit SoupBinServer(int32_t listenPort, const std::string& sessionId = "ABC")
+            : acceptor(io_context, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), listenPort)),
+            sessionId(soupbin_trim(sessionId))
     {
         boost::asio::post(serverStrand, [this]() { do_accept(); });
         runThread = std::thread([this]() { io_context.run(); } );
@@ -44,6 +53,9 @@ class SoupBinServer
     {
         stop();
     }
+
+    SoupBinServer(const SoupBinServer&) = delete;
+    SoupBinServer& operator=(const SoupBinServer&) = delete;
 
     /***
      * Stop the io thread, then every connection. Safe to call more than once.
@@ -61,15 +73,33 @@ class SoupBinServer
             c->stop();
     }
 
-    SoupBinServer(const SoupBinServer&) = delete;
-    SoupBinServer& operator=(const SoupBinServer&) = delete;
-
-    void set_login_verifier(SoupBinLoginVerifier* verifier) { loginVerifier = verifier; }
+    /***
+     * @param verifier checks each login. Without one every login is accepted.
+     * Set it before clients connect; the server does not take ownership.
+     */
+    void set_login_verifier(SoupBinLoginVerifier* verifier)
+    {
+        boost::asio::post(serverStrand, [this, verifier]() { loginVerifier = verifier; });
+    }
 
     /***
      * @returns the port the server is listening on (useful when constructed with port 0)
      */
     uint16_t port() const { return localPort; }
+
+    /***
+     * @returns the session clients log in to
+     */
+    const std::string& session_id() const { return sessionId; }
+
+    /***
+     * @returns the number of open connections, logged in or not.
+     * Never call this from the io thread (e.g. from a connection callback): it would deadlock.
+     */
+    size_t connection_count()
+    {
+        return with_connections([](const auto& conns) { return conns.size(); });
+    }
 
     void send_unsequenced(const std::vector<unsigned char>& bytes)
     {
@@ -92,20 +122,16 @@ class SoupBinServer
     }
 
     /***
-     * Called from a connection's strand after its login is accepted
+     * Send an end of session packet to every logged in client, which closes their connections.
+     * New logins are still accepted.
      */
-    void repeat_from(SoupBinConnection* conn, uint64_t startPos)
+    void end_session()
     {
-        boost::asio::post(serverStrand, [this, conn, startPos]() {
-            // replay and subscribe in one step on the server strand, so a message
-            // sent concurrently goes out after the replay and is never missed or repeated
-            for(uint64_t seq = startPos; seq != 0 && seq < nextSeq; ++seq)
-            {
-                auto itr = messages.find(seq);
-                if (itr != messages.end())
-                    conn->send_sequenced(itr->first, itr->second);
-            }
-            subscribed.insert(conn);
+        boost::asio::post(serverStrand, [this]() {
+            for(auto& c : connections)
+                if (subscribed.count(c.get()) != 0)
+                    c->end_session();
+            subscribed.clear();
         });
     }
 
@@ -126,7 +152,8 @@ class SoupBinServer
     }
 
     private:
-    // boost asio, runs on the server strand
+    // the rest runs on the server strand
+
     void do_accept()
     {
         acceptor.async_accept(boost::asio::bind_executor(serverStrand,
@@ -135,7 +162,7 @@ class SoupBinServer
                 return;
             if (!ec)
             {
-                auto conn = std::make_shared<CONNECTION>(std::move(socket), &repeater);
+                auto conn = std::make_shared<CONNECTION>(std::move(socket), &owner);
                 conn->start();
                 connections.push_back(std::move(conn));
             }
@@ -144,13 +171,74 @@ class SoupBinServer
     }
 
     /***
+     * @returns the connection, or nullptr if it has already been removed
+     */
+    std::shared_ptr<CONNECTION> find(SoupBinConnection* conn)
+    {
+        auto itr = std::find_if(connections.begin(), connections.end(),
+                [conn](const auto& c) { return c.get() == conn; });
+        return itr == connections.end() ? nullptr : *itr;
+    }
+
+    void handle_login(SoupBinConnection* raw, const LoginDetails& details)
+    {
+        auto conn = find(raw);
+        if (conn == nullptr || subscribed.count(raw) != 0)
+            return; // gone, or already logged in
+        if (loginVerifier != nullptr && !loginVerifier->IsValid(details.username, details.password))
+        {
+            conn->reject_login('A');
+            return;
+        }
+        if (!details.requestedSession.empty() && details.requestedSession != sessionId)
+        {
+            conn->reject_login('S');
+            return;
+        }
+        // 0 means "start with the next message". A number past the end also starts there.
+        uint64_t start = details.requestedSequenceNumber;
+        if (start == 0 || start > nextSeq)
+            start = nextSeq;
+        conn->accept_login(sessionId, start);
+        // replay and subscribe in one step on the server strand, so a message sent
+        // concurrently goes out after the replay and is never missed or repeated
+        for(uint64_t seq = start; seq < nextSeq; ++seq)
+        {
+            auto itr = messages.find(seq);
+            if (itr != messages.end())
+                conn->send_sequenced(itr->first, itr->second);
+        }
+        subscribed.insert(raw);
+    }
+
+    void handle_closed(SoupBinConnection* raw)
+    {
+        subscribed.erase(raw);
+        auto itr = std::find_if(connections.begin(), connections.end(),
+                [raw](const auto& c) { return c.get() == raw; });
+        if (itr == connections.end())
+            return;
+        // the timer thread only posts work, so waiting for it here cannot deadlock
+        (*itr)->stop_heartbeat();
+        // pending handlers hold their own references, the last one to finish frees the connection
+        connections.erase(itr);
+    }
+
+    /***
      * Connections call back through this member rather than through the server itself,
      * so the callback never races with the server's own destructor
      */
-    struct Repeater : public MessageRepeater
+    struct Owner : public SoupBinConnectionOwner
     {
-        explicit Repeater(SoupBinServer* server) : server(server) {}
-        void repeat_from(SoupBinConnection* conn, uint64_t startPos) override { server->repeat_from(conn, startPos); }
+        explicit Owner(SoupBinServer* server) : server(server) {}
+        void on_login(SoupBinConnection* conn, const LoginDetails& details) override
+        {
+            boost::asio::post(server->serverStrand, [s = server, conn, details]() { s->handle_login(conn, details); });
+        }
+        void on_closed(SoupBinConnection* conn) override
+        {
+            boost::asio::post(server->serverStrand, [s = server, conn]() { s->handle_closed(conn); });
+        }
         SoupBinServer* server;
     };
 
@@ -161,9 +249,10 @@ class SoupBinServer
     boost::asio::strand<boost::asio::io_context::executor_type> serverStrand = boost::asio::make_strand(io_context);
     boost::asio::ip::tcp::acceptor acceptor;
     const uint16_t localPort = acceptor.local_endpoint().port();
-    SoupBinLoginVerifier* loginVerifier = nullptr;
-    Repeater repeater{this};
+    const std::string sessionId;
+    Owner owner{this};
     // only touched on the server strand
+    SoupBinLoginVerifier* loginVerifier = nullptr;
     uint64_t nextSeq = 1;
     std::unordered_map<uint64_t, std::vector<unsigned char> > messages;
     std::vector<std::shared_ptr<CONNECTION> > connections;

@@ -3,6 +3,23 @@
 #include "soup_bin_client.h"
 #include <thread>
 #include <array>
+
+/***
+ * Poll until the condition is true or the timeout passes
+ * @returns the final value of the condition
+ */
+template<typename PRED>
+static bool wait_for(PRED pred, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000))
+{
+    auto deadline = std::chrono::steady_clock::now() + timeout;
+    while(!pred())
+    {
+        if (std::chrono::steady_clock::now() > deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
 #include <functional>
 #include <future>
 
@@ -27,6 +44,14 @@ class MyConnection : public SoupBinConnection
         nextSeq = in.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
         set_session_id(in.get_string(soupbintcp::login_accepted::SESSION));
     }
+    void on_login_rejected(const soupbintcp::login_rejected& in) override
+    {
+        rejectReason = (char)in.get_raw_byte(soupbintcp::login_rejected::REJECT_REASON_CODE.offset);
+    }
+    void on_end_of_session(const soupbintcp::end_of_session&) override
+    {
+        endOfSession = true;
+    }
     void on_sequenced_data(const soupbintcp::sequenced_data& in) override
     {
         uint64_t seq = get_next_seq();
@@ -40,6 +65,8 @@ class MyConnection : public SoupBinConnection
     }
     std::atomic<uint32_t> numClientHeartbeats = 0;
     std::atomic<uint32_t> numServerHeartbeats = 0;
+    std::atomic<char> rejectReason = 0;
+    std::atomic<bool> endOfSession = false;
     private:
     std::mutex receivedMutex;
     std::unordered_map<uint64_t, std::vector<unsigned char>> received;
@@ -49,7 +76,7 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
 {
     public:
     // port 0 lets the OS pick a free port, see port()
-    MySoupBinServer(uint32_t port = 0) : SoupBinServer(port)
+    MySoupBinServer(uint32_t port = 0, const std::string& session = "ABC") : SoupBinServer(port, session)
     {
     }
     uint32_t GetNumClientHeartbeats()
@@ -267,4 +294,123 @@ TEST(SoupBinServerTests, UnknownPacketTypeDisconnects)
     MySoupBinServer server;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_TRUE(server_disconnects_after(server.port(), {0, 1, 'Q'}));
+}
+
+
+class PasswordVerifier : public SoupBinLoginVerifier
+{
+    public:
+    bool IsValid(const std::string& username, const std::string& password) override
+    {
+        return username == "test1" && password == "secret";
+    }
+};
+
+static void send_text(MySoupBinServer& server, const std::string& msg)
+{
+    server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
+}
+
+TEST(SoupBinServerTests, LoginVerifierAcceptsGoodPassword)
+{
+    PasswordVerifier verifier;
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+    MySoupBinClient client(server.Address(), "test1", "secret");
+    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "       ABC"; }));
+    send_text(server, "Hello");
+    EXPECT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
+    EXPECT_EQ(client.client.connection().rejectReason, 0);
+}
+
+TEST(SoupBinServerTests, LoginVerifierRejectsBadPassword)
+{
+    PasswordVerifier verifier;
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+    MySoupBinClient client(server.Address(), "test1", "wrong");
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().rejectReason == 'A'; }));
+    // both sides close, and the server forgets the connection
+    EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+    // and it is never sent data
+    send_text(server, "Hello");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(client.GetMessages().size(), 0u);
+}
+
+TEST(SoupBinServerTests, UnknownSessionRejected)
+{
+    MySoupBinServer server(0, "ABC");
+    MySoupBinClient client(server.Address(), "test1", "password", "OTHER", 0);
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().rejectReason == 'S'; }));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+}
+
+TEST(SoupBinServerTests, MatchingSessionAccepted)
+{
+    MySoupBinServer server(0, "ABC");
+    MySoupBinClient client(server.Address(), "test1", "password", "ABC", 0);
+    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "       ABC"; }));
+    EXPECT_EQ(client.client.connection().rejectReason, 0);
+}
+
+TEST(SoupBinServerTests, SequenceZeroStartsWithNextMessage)
+{
+    MySoupBinServer server;
+    send_text(server, "Old1");
+    send_text(server, "Old2");
+    send_text(server, "Old3");
+    // 0 means: no replay, start with the next message generated
+    MySoupBinClient client(server.Address(), "test1", "password", "", 0);
+    EXPECT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    EXPECT_EQ(client.GetCurrentSequenceNo(), 4u);
+    send_text(server, "New4");
+    EXPECT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
+    EXPECT_EQ(client.GetMessage(4), "New4");
+}
+
+TEST(SoupBinServerTests, SequencePastTheEndStartsWithNextMessage)
+{
+    MySoupBinServer server;
+    send_text(server, "Old1");
+    MySoupBinClient client(server.Address(), "test1", "password", "", 50);
+    EXPECT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    EXPECT_EQ(client.GetCurrentSequenceNo(), 2u);
+}
+
+TEST(SoupBinServerTests, LogoutClosesConnection)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    EXPECT_EQ(server.connection_count(), 1u);
+    client.client.connection().logout();
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+    EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+}
+
+TEST(SoupBinServerTests, DisconnectedClientsAreRemoved)
+{
+    MySoupBinServer server;
+    {
+        MySoupBinClient client1(server.Address(), "test1", "password");
+        MySoupBinClient client2(server.Address(), "test2", "password");
+        EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 2; }));
+    }
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+    // sending to nobody is fine
+    send_text(server, "Hello");
+    EXPECT_EQ(server.connection_count(), 0u);
+}
+
+TEST(SoupBinServerTests, EndOfSessionClosesClients)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    server.end_session();
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().endOfSession.load(); }));
+    EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
 }
