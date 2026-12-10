@@ -196,6 +196,8 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     protected:
     // These are called on the strand when messages come in. The connection updates its own state
     // (status, session, sequence number) before calling them, so overrides need not call the base.
+    // On End of Session the session is cleared and the next sequence number reset to 1, ready to
+    // log in to the next session.
     // After a login rejected, logout request or end of session the connection closes itself.
     virtual void on_debug(const soupbintcp::debug_packet&) {}
     virtual void on_login_accepted(const soupbintcp::login_accepted&) {}

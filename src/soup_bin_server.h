@@ -1,8 +1,12 @@
 #pragma once
 #include "soup_bin_connection.h"
 #include <algorithm>
+#include <cctype>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -32,6 +36,10 @@ class AnonymousLoginVerifier : public SoupBinLoginVerifier
  * Threading: one io thread runs all network work. The server's own state (connections,
  * stored messages, sequence numbers) is only touched on the server strand, and each
  * connection has its own strand. Public methods may be called from any thread.
+ *
+ * Sessions: the server serves one session at a time. end_session() ends it for good: its
+ * messages are dropped and nobody can log in to it again. start_session() begins the next
+ * one, numbered from 1. Between the two, every login is rejected as "session not available".
 */
 template<typename CONNECTION>
 class SoupBinServer
@@ -39,12 +47,15 @@ class SoupBinServer
     public:
     /***
      * @param listenPort the port to listen on, or 0 to let the OS pick one (see port())
-     * @param sessionId the session clients log in to, at most 10 characters
+     * @param sessionId the first session, 1 to 10 letters and digits
+     * @throws std::invalid_argument if the session id is not valid
      */
     explicit SoupBinServer(int32_t listenPort, const std::string& sessionId = "ABC")
-            : acceptor(io_context, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), listenPort)),
-              sessionId(soupbin_trim(sessionId))
+            : acceptor(io_context, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), listenPort))
     {
+        // nothing else runs yet, so the session state can be set directly
+        currentSession = activeSession = valid_session_id(sessionId);
+        usedSessions.insert(currentSession);
         boost::asio::post(serverStrand, [this]() { do_accept(); });
         runThread = std::thread([this]() { io_context.run(); });
     }
@@ -85,9 +96,13 @@ class SoupBinServer
     uint16_t port() const { return localPort; }
 
     /***
-     * @returns the session clients log in to
+     * @returns the session clients log in to, or "" between end_session() and start_session()
      */
-    const std::string& session_id() const { return sessionId; }
+    std::string session_id() const
+    {
+        std::scoped_lock lock(sessionMutex);
+        return currentSession;
+    }
 
     /***
      * @returns the number of open connections, logged in or not.
@@ -107,29 +122,77 @@ class SoupBinServer
         });
     }
 
-    void send_sequenced(const std::vector<unsigned char>& bytes)
+    /***
+     * Add a message to the current session, kept for replay, and send it to every logged in client
+     * @returns false, and sends nothing, if there is no session (after end_session())
+     */
+    bool send_sequenced(const std::vector<unsigned char>& bytes)
     {
+        std::scoped_lock lock(sessionMutex);
+        if (currentSession.empty())
+            return false;
+        // posted under the lock, so it lands in the session that was current when it was called
         boost::asio::post(serverStrand, [this, bytes]() {
+            if (activeSession.empty())
+                return;
             uint64_t seq = nextSeq++;
             messages[seq] = bytes;
             for (auto& c : connections)
                 if (subscribed.count(c.get()) != 0)
                     c->send_sequenced(seq, bytes);
         });
+        return true;
     }
 
     /***
-     * Send an end of session packet to every logged in client, which closes their connections.
-     * New logins are still accepted.
+     * End the current session (spec 1.4, 2.2.6): send End of Session to every logged in client,
+     * which closes their connections, and drop the session's messages. Nobody can log in to it
+     * again; until start_session() every login is rejected with 'S'.
+     * @returns false if there was no session to end
      */
-    void end_session()
+    bool end_session()
     {
-        boost::asio::post(serverStrand, [this]() {
-            for (auto& c : connections)
-                if (subscribed.count(c.get()) != 0)
-                    c->end_session();
-            subscribed.clear();
+        std::scoped_lock lock(sessionMutex);
+        if (currentSession.empty())
+            return false;
+        currentSession.clear();
+        post_end_session();
+        return true;
+    }
+
+    /***
+     * Begin the next session, numbered from 1. A current session is ended first, as by end_session().
+     * @param sessionId 1 to 10 letters and digits, never used before by this server: a reused id
+     * would let clients of the old session reconnect to it
+     * @throws std::invalid_argument if the id is not valid or has been used before
+     */
+    void start_session(const std::string& sessionId)
+    {
+        std::string next = valid_session_id(sessionId);
+        std::scoped_lock lock(sessionMutex);
+        if (usedSessions.count(next) != 0)
+            throw std::invalid_argument("session " + next + " has already been used");
+        if (!currentSession.empty())
+            post_end_session();
+        usedSessions.insert(next);
+        currentSession = next;
+        boost::asio::post(serverStrand, [this, next]() {
+            activeSession = next;
+            nextSeq = 1;
         });
+    }
+
+    /***
+     * @returns the session id without padding
+     * @throws std::invalid_argument unless it is 1 to 10 letters and digits (spec 2.2.1: alphanumeric)
+     */
+    static std::string valid_session_id(const std::string& sessionId)
+    {
+        std::string id = soupbin_trim(sessionId);
+        bool alphanumeric = std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) != 0; });
+        if (id.empty() || id.size() > soupbintcp::login_accepted::SESSION.length || !alphanumeric)
+            throw std::invalid_argument("a session id is 1 to 10 letters and digits, not \"" + sessionId + "\"");
+        return id;
     }
 
     protected:
@@ -149,6 +212,22 @@ class SoupBinServer
     }
 
     private:
+    /***
+     * Post the work of ending the session. Called with sessionMutex held.
+     */
+    void post_end_session()
+    {
+        boost::asio::post(serverStrand, [this]() {
+            for (auto& c : connections)
+                if (subscribed.count(c.get()) != 0)
+                    c->end_session();
+            subscribed.clear();
+            activeSession.clear();
+            // the session is over, so nothing can ask for these again
+            messages.clear();
+        });
+    }
+
     // the rest runs on the server strand
 
     void do_accept()
@@ -193,7 +272,8 @@ class SoupBinServer
             conn->reject_login('A');
             return;
         }
-        if (!details.requestedSession.empty() && details.requestedSession != sessionId)
+        // between sessions there is nothing to log in to, and an ended session is gone for good
+        if (activeSession.empty() || (!details.requestedSession.empty() && details.requestedSession != activeSession))
         {
             conn->reject_login('S');
             return;
@@ -202,7 +282,7 @@ class SoupBinServer
         uint64_t start = details.requestedSequenceNumber;
         if (start == 0 || start > nextSeq)
             start = nextSeq;
-        conn->accept_login(sessionId, start);
+        conn->accept_login(activeSession, start);
         // replay and subscribe in one step on the server strand, so a message sent
         // concurrently goes out after the replay and is never missed or repeated
         for (uint64_t seq = start; seq < nextSeq; ++seq)
@@ -267,10 +347,15 @@ class SoupBinServer
     boost::asio::strand<boost::asio::io_context::executor_type> serverStrand = boost::asio::make_strand(io_context);
     boost::asio::ip::tcp::acceptor acceptor;
     const uint16_t localPort = acceptor.local_endpoint().port();
-    const std::string sessionId;
     Owner owner{this};
+    // Session state as callers see it, changed when a public method is called. Work is posted to the
+    // strand with this mutex held, so the strand sees session changes in the order they were made.
+    mutable std::mutex sessionMutex;
+    std::string currentSession; // "" between sessions
+    std::unordered_set<std::string> usedSessions;
     // only touched on the server strand
     SoupBinLoginVerifier* loginVerifier = nullptr;
+    std::string activeSession; // the session as the strand sees it, "" between sessions
     uint64_t nextSeq = 1;
     std::unordered_map<uint64_t, std::vector<unsigned char>> messages;
     std::vector<std::shared_ptr<CONNECTION>> connections;

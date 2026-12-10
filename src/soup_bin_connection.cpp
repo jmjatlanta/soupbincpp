@@ -305,6 +305,9 @@ void SoupBinConnection::dispatch()
         on_server_heartbeat(soupbintcp::server_heartbeat(currentIncoming.data()));
         break;
     case ('Z'): // server end of session
+        // that session is gone for good: the next login asks for the next session, from its start (spec 1.4)
+        set_session_id("");
+        nextSeq = 1;
         on_end_of_session(soupbintcp::end_of_session(currentIncoming.data()));
         close_socket();
         break;

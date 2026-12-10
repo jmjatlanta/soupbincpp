@@ -787,3 +787,90 @@ TEST(SoupBinServerTests, ConnectionConstructorExceptionKeepsServerAccepting)
     MySoupBinClient accepted(address, "test2", "password");
     EXPECT_TRUE(wait_for([&]() { return accepted.client.connection().is_logged_in(); }));
 }
+
+TEST(SoupBinServerTests, EndedSessionCannotBeRejoined)
+{
+    MySoupBinServer server(0, "ABC");
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    EXPECT_TRUE(server.end_session());
+    EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+    EXPECT_EQ(server.session_id(), "");
+    // neither the ended session nor "the current session" is available until a new one starts
+    MySoupBinClient sameSession(server.Address(), "test1", "password", "ABC", 1);
+    EXPECT_TRUE(wait_for([&]() { return sameSession.client.connection().rejectReason == 'S'; }));
+    MySoupBinClient anySession(server.Address(), "test1", "password", "", 1);
+    EXPECT_TRUE(wait_for([&]() { return anySession.client.connection().rejectReason == 'S'; }));
+    // and nothing can be added to it
+    EXPECT_FALSE(server.send_sequenced({'x'}));
+    EXPECT_FALSE(server.end_session());
+}
+
+TEST(SoupBinServerTests, NewSessionStartsNumberingAgain)
+{
+    MySoupBinServer server(0, "ABC");
+    send_text(server, "Old1");
+    send_text(server, "Old2");
+    server.end_session();
+    server.start_session("DEF");
+    EXPECT_EQ(server.session_id(), "DEF");
+    // asking for everything from 1 gets the new session's messages only
+    MySoupBinClient client(server.Address(), "test1", "password", "", 1);
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    EXPECT_EQ(client.GetSessionId(), "DEF");
+    EXPECT_EQ(client.GetCurrentSequenceNo(), 1u);
+    EXPECT_TRUE(server.send_sequenced({'N', 'e', 'w', '1'}));
+    EXPECT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
+    EXPECT_EQ(client.GetMessage(1), "New1");
+    // the old session is still refused by name
+    MySoupBinClient oldSession(server.Address(), "test1", "password", "ABC", 1);
+    EXPECT_TRUE(wait_for([&]() { return oldSession.client.connection().rejectReason == 'S'; }));
+}
+
+TEST(SoupBinServerTests, StartSessionEndsTheCurrentOne)
+{
+    MySoupBinServer server(0, "ABC");
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    server.start_session("DEF");
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().endOfSession.load(); }));
+    EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+}
+
+TEST(SoupBinServerTests, ClientRejoinsTheNextSessionAfterEndOfSession)
+{
+    MySoupBinServer server(0, "ABC");
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    send_text(server, "Old1");
+    ASSERT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
+    server.start_session("DEF");
+    ASSERT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+    // the client forgot the ended session and is ready for the next one from its start
+    std::string session = client.GetSessionId();
+    uint64_t next = client.GetCurrentSequenceNo();
+    EXPECT_EQ(session, "");
+    EXPECT_EQ(next, 1u);
+    send_text(server, "New1");
+    // reconnecting with what it holds joins the new session and replays it
+    MySoupBinClient again(server.Address(), "test1", "password", session, next);
+    EXPECT_TRUE(wait_for([&]() { return again.GetMessages().size() == 1; }));
+    EXPECT_EQ(again.GetSessionId(), "DEF");
+    EXPECT_EQ(again.GetMessage(1), "New1");
+}
+
+TEST(SoupBinServerTests, SessionIdsAreValidatedAndNeverReused)
+{
+    EXPECT_THROW(MySoupBinServer(0, ""), std::invalid_argument);
+    EXPECT_THROW(MySoupBinServer(0, "ELEVENCHARS"), std::invalid_argument);
+    EXPECT_THROW(MySoupBinServer(0, "A-B"), std::invalid_argument);
+    MySoupBinServer server(0, "ABC");
+    EXPECT_THROW(server.start_session("ABC"), std::invalid_argument); // the current one
+    server.start_session("DEF");
+    EXPECT_THROW(server.start_session("ABC"), std::invalid_argument); // an ended one
+    EXPECT_THROW(server.start_session("TOOLONGNAME"), std::invalid_argument);
+    EXPECT_EQ(server.session_id(), "DEF");
+    // padding around an id is not part of it
+    server.start_session("  GHI ");
+    EXPECT_EQ(server.session_id(), "GHI");
+}

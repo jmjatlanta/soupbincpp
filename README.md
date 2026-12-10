@@ -26,11 +26,12 @@ The protocol is defined in the
 | Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
 | Client tracks the session and next sequence number itself; unsequenced data is not counted | ✅ Supported |
 | Requested sequence number 0, or past the end, starts with the next message generated | ✅ Supported (the spec's "most recently generated message" is read as the next one) |
-| Logout request and end of session | ✅ Supported |
+| Logout request | ✅ Supported |
+| End of Session ends the session for good: no rejoining it, and the next session starts again at 1 | ✅ Supported |
 | Heartbeat after one second with nothing sent, once logged in | ✅ Supported (interval configurable) |
 | Close the connection after 15 s with nothing received | ✅ Supported (timeout configurable, or off) |
 | Alpha fields padded with spaces | ⚠️ Padded with NULs on send. The server trims both from login fields |
-| Bounded message store | ❌ The server keeps every sequenced message for replay, for the life of the session |
+| Bounded message store | ⚠️ The server keeps every sequenced message in memory until the session ends |
 
 ## Requirements
 
@@ -132,7 +133,8 @@ Things to know:
   counts sequenced messages (`next_sequence_number()`). Unsequenced data is not counted.
 - **Reconnecting:** create a new client with the old connection's `get_session_id()` and
   `next_sequence_number()`. The server replays everything from there, then carries on with live
-  messages.
+  messages. After End of Session the client has already cleared its session and reset its next
+  sequence number to 1, so the same recipe joins the next session from its start.
 - **Sending:** `send_unsequenced()` returns `false` and sends nothing until the login has been
   accepted. Server-only operations (`send_sequenced`, `accept_login`, `reject_login`, `end_session`)
   throw `std::logic_error` on a client connection, and `logout` throws on a server-side one.
@@ -142,11 +144,16 @@ Things to know:
   `on_callback_error(what)` reports it; the process and every other connection carry on. A login
   verifier that throws rejects the login, and a connection constructor that throws drops that socket.
 - **Keeping messages:** the library stores nothing on the client. Override `on_sequenced_data` if
-  you want a log. The server keeps every sequenced message for replay.
+  you want a log. The server keeps every sequenced message of the current session for replay, and
+  drops them when the session ends.
 - **Heartbeat timing:** call `set_heartbeat_timing(interval, idleTimeout)` from your connection's
   constructor to change the 1 s heartbeat interval or the 15 s idle timeout.
-- **Ending a session:** `client.connection().logout()` from the client, or
-  `server.end_session()` to send End of Session to every logged-in client.
+- **Logging out:** `client.connection().logout()` asks the server to close the connection.
+- **Sessions:** `server.end_session()` sends End of Session to every logged-in client and ends the
+  session for good; until `server.start_session("NEXT")` every login is rejected with `S`.
+  `start_session` also ends a current session first. Session ids are 1 to 10 letters and digits,
+  and a server never reuses one, so clients of an ended session can't rejoin it by mistake.
+  `send_sequenced` returns `false` between sessions.
 
 ## Design
 
@@ -176,9 +183,9 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 49 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+There are 54 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
 order, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
-session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, end of session, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
+session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, ending and starting sessions, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
 shutdown while clients are connected.
 
 CI runs the suite with GCC and Clang in debug, release, TSan and ASan/UBSan builds, with warnings
