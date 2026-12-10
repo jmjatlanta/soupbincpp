@@ -231,6 +231,19 @@ struct debug_packet : public message<DEBUG_PACKET_LEN>
 
     debug_packet() : message('+') {}
     debug_packet(const unsigned char* in) : message(in) {}
+    /***
+     * @param text free form, human readable text (spec 2.1)
+     * @throws std::length_error if it does not fit a packet
+     */
+    explicit debug_packet(const std::string& text) : message('+')
+    {
+        set_message(std::vector<unsigned char>(text.begin(), text.end()));
+    }
+    std::string text() const
+    {
+        auto bytes = get_message();
+        return std::string(bytes.begin(), bytes.end());
+    }
 };
 
 /*****

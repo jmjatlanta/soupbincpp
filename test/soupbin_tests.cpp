@@ -215,3 +215,17 @@ TEST(SoupTests, NulPaddedFieldsStillRead)
     EXPECT_EQ(in.get_string(soupbintcp::login_request::REQUESTED_SESSION), "ABC");
     EXPECT_EQ(in.get_string(soupbintcp::login_request::PASSWORD), "");
 }
+
+TEST(SoupTests, DebugPacketCarriesText)
+{
+    soupbintcp::debug_packet out("hello host");
+    auto wire = out.get_record_as_vec();
+    ASSERT_EQ(wire.size(), 13u);
+    EXPECT_EQ(wire[0], 0);
+    EXPECT_EQ(wire[1], 11); // the type byte plus 10 bytes of text
+    EXPECT_EQ(wire[2], '+');
+    soupbintcp::debug_packet in(wire.data());
+    EXPECT_EQ(in.text(), "hello host");
+    EXPECT_EQ(soupbintcp::debug_packet().text(), "");
+    EXPECT_THROW(soupbintcp::debug_packet(std::string(0xFFFF, 'x')), std::length_error);
+}

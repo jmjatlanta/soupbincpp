@@ -136,6 +136,15 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     */
     bool send_unsequenced(const std::vector<unsigned char>& bytes);
 
+    /*****
+     * @brief send a debug packet: human readable text the other side's software ignores (spec 2.1).
+     * Either side may send one at any time, before or after login.
+     * @param text the text
+     * @returns false, and sends nothing, if the socket is not open
+     * @throws std::length_error if the text does not fit a packet
+    */
+    bool send_debug(const std::string& text);
+
     /****
      * @brief (server side) tell the client its login worked
      * @param session the session id

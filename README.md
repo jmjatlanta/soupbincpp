@@ -28,6 +28,7 @@ The protocol is defined in the
 | Client tracks the session and next sequence number itself; unsequenced data is not counted | ✅ Supported |
 | Requested sequence number 0, or past the end, starts with the next message generated | ✅ Supported (the spec's "most recently generated message" is read as the next one) |
 | Logout request | ✅ Supported |
+| Debug packets from either side at any time, including a greeting to each new connection (the spec's host name example) | ✅ Supported |
 | End of Session ends the session for good: no rejoining it, and the next session starts again at 1 | ✅ Supported |
 | Heartbeat after one second with nothing sent, once logged in | ✅ Supported (interval configurable) |
 | Close the connection after 15 s with nothing received | ✅ Supported (timeout configurable, or off) |
@@ -142,6 +143,11 @@ Things to know:
 - **Sending:** `send_unsequenced()` returns `false` and sends nothing until the login has been
   accepted. Server-only operations (`send_sequenced`, `accept_login`, `reject_login`, `end_session`)
   throw `std::logic_error` on a client connection, and `logout` throws on a server-side one.
+- **Debug packets:** `send_debug(text)` on a client or connection, or `server.send_debug(text)` to
+  every open connection, at any time, before or after login. `server.set_debug_greeting(text)`
+  sends one to each new connection as soon as it is accepted, for example the host name, so someone
+  connecting by hand can check they reached the right server. Received ones go to `on_debug`, which
+  ignores them by default, as the spec asks.
 - **Protocol errors:** a packet from the wrong side or at the wrong time closes the connection.
   Override `on_protocol_error(reason)` to log why.
 - **Exceptions in your code:** if an `on_*` callback throws, that connection closes and
@@ -187,9 +193,9 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 61 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+There are 66 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
 order, space padding, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
-session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, ending and starting sessions, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
+session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, debug packets, ending and starting sessions, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
 shutdown while clients are connected.
 
 CI runs the suite with GCC and Clang in debug, release, TSan and ASan/UBSan builds, with warnings

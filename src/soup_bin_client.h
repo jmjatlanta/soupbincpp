@@ -29,6 +29,11 @@ class SoupBinClient
      */
     bool send_unsequenced(const std::vector<unsigned char>& bytes) { return conn.send_unsequenced(bytes); }
 
+    /***
+     * @returns false, and sends nothing, if the socket is not open. Works before login too.
+     */
+    bool send_debug(const std::string& text) { return conn.send_debug(text); }
+
     CONNECTION& connection() { return conn; }
     const CONNECTION& connection() const { return conn; }
 

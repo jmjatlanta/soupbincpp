@@ -43,6 +43,16 @@ class MyConnection : public SoupBinConnection
     void on_end_of_session(const soupbintcp::end_of_session&) override { endOfSession = true; }
     void on_unsequenced_data(const soupbintcp::unsequenced_data&) override { numUnsequenced++; }
     void on_protocol_error(const std::string&) override { numProtocolErrors++; }
+    void on_debug(const soupbintcp::debug_packet& in) override
+    {
+        std::scoped_lock lock(receivedMutex);
+        debugTexts.push_back(in.text());
+    }
+    std::vector<std::string> GetDebugTexts()
+    {
+        std::scoped_lock lock(receivedMutex);
+        return debugTexts;
+    }
     void on_sequenced_data(uint64_t seq, const soupbintcp::sequenced_data& in) override
     {
         std::scoped_lock lock(receivedMutex);
@@ -63,6 +73,7 @@ class MyConnection : public SoupBinConnection
     private:
     std::mutex receivedMutex;
     std::unordered_map<uint64_t, std::vector<unsigned char>> received;
+    std::vector<std::string> debugTexts;
 };
 
 class MySoupBinServer : public SoupBinServer<MyConnection>
@@ -86,6 +97,16 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
             for (auto& c : conns)
                 total += c->numServerHeartbeats;
             return total;
+        });
+    }
+    std::vector<std::string> GetDebugTexts()
+    {
+        return with_connections([](const auto& conns) {
+            std::vector<std::string> texts;
+            for (auto& c : conns)
+                for (auto& t : c->GetDebugTexts())
+                    texts.push_back(t);
+            return texts;
         });
     }
     uint32_t GetNumUnsequenced()
@@ -902,4 +923,58 @@ TEST(SoupBinServerTests, IEqualsIgnoresCaseOnly)
     EXPECT_FALSE(soupbin_iequals("Secret", "Secret "));
     EXPECT_FALSE(soupbin_iequals("abc", "abd"));
     EXPECT_TRUE(soupbin_iequals("", ""));
+}
+
+TEST(SoupBinServerTests, ServerGreetsNewConnectionsFirst)
+{
+    MySoupBinServer server;
+    server.set_debug_greeting("HOST1");
+    // connect by hand, without logging in, as the spec's example does
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::socket skt(ctx);
+    skt.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), server.port()));
+    std::array<unsigned char, 3 + 5> wire{};
+    size_t received = 0;
+    boost::asio::async_read(skt, boost::asio::buffer(wire),
+            [&](boost::system::error_code ec, std::size_t n) { received = ec ? 0 : n; });
+    ctx.run_for(std::chrono::seconds(2)); // fail quickly, not at the server's idle timeout
+    ASSERT_EQ(received, wire.size());
+    soupbintcp::debug_packet greeting(wire.data());
+    EXPECT_EQ(greeting.message_type, '+');
+    EXPECT_EQ(greeting.text(), "HOST1");
+}
+
+TEST(SoupBinServerTests, GreetingDoesNotDisturbLogin)
+{
+    MySoupBinServer server;
+    server.set_debug_greeting("HOST1");
+    MySoupBinClient client(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    EXPECT_EQ(client.client.connection().GetDebugTexts(), std::vector<std::string>{"HOST1"});
+    EXPECT_EQ(client.client.connection().numProtocolErrors, 0u);
+}
+
+TEST(SoupBinServerTests, DebugPacketsTravelBothWays)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    EXPECT_TRUE(client.client.send_debug("from client"));
+    EXPECT_TRUE(wait_for([&]() { return server.GetDebugTexts() == std::vector<std::string>{"from client"}; }));
+    server.send_debug("from server");
+    EXPECT_TRUE(wait_for(
+            [&]() { return client.client.connection().GetDebugTexts() == std::vector<std::string>{"from server"}; }));
+    // debug packets are not data: the sequence number does not move
+    EXPECT_EQ(client.GetCurrentSequenceNo(), 1u);
+    EXPECT_TRUE(client.client.connection().is_logged_in());
+}
+
+TEST(SoupBinServerTests, SendDebugNeedsAnOpenSocket)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    client.client.connection().logout();
+    ASSERT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
+    EXPECT_FALSE(client.client.send_debug("too late"));
 }

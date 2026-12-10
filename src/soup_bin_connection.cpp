@@ -420,6 +420,14 @@ void SoupBinConnection::send_sequenced(const std::vector<unsigned char>& bytes)
     send_sequenced(get_next_seq(), bytes);
 }
 
+bool SoupBinConnection::send_debug(const std::string& text)
+{
+    if (!is_connected())
+        return false;
+    send(soupbintcp::debug_packet(text).get_record_as_vec());
+    return true;
+}
+
 bool SoupBinConnection::send_unsequenced(const std::vector<unsigned char>& bytes)
 {
     // unsequenced data only flows after Login Accepted (spec 1.2)

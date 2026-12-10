@@ -129,6 +129,30 @@ class SoupBinServer
     }
 
     /***
+     * @param text sent in a debug packet to each new connection as soon as it is accepted, before
+     * anything else; "" (the default) sends none. The spec's example is the server's host name, so
+     * someone connecting by hand can check they reached the right server (spec 5.2.2).
+     */
+    void set_debug_greeting(const std::string& text)
+    {
+        soupbintcp::debug_packet check(text); // throws now if the text does not fit a packet
+        boost::asio::post(serverStrand, [this, text]() { debugGreeting = text; });
+    }
+
+    /***
+     * Send a debug packet to every open connection, logged in or not (spec 2.1)
+     * @throws std::length_error if the text does not fit a packet
+     */
+    void send_debug(const std::string& text)
+    {
+        soupbintcp::debug_packet check(text);
+        boost::asio::post(serverStrand, [this, text]() {
+            for (auto& c : connections)
+                c->send_debug(text);
+        });
+    }
+
+    /***
      * @returns the port the server is listening on (useful when constructed with port 0)
      */
     uint16_t port() const { return localPort; }
@@ -281,6 +305,9 @@ class SoupBinServer
                 {
                     auto conn = std::make_shared<CONNECTION>(std::move(socket), &owner);
                     conn->start();
+                    // queued on the connection's strand after start(), so it is the first thing sent
+                    if (!debugGreeting.empty())
+                        conn->send_debug(debugGreeting);
                     connections.push_back(std::move(conn));
                 }
                 catch (...)
@@ -393,6 +420,7 @@ class SoupBinServer
     std::unordered_set<std::string> usedSessions;
     // only touched on the server strand
     SoupBinLoginVerifier* loginVerifier = nullptr;
+    std::string debugGreeting;
     std::string activeSession; // the session as the strand sees it, "" between sessions
     uint64_t nextSeq = 1;
     std::unordered_map<uint64_t, std::vector<unsigned char>> messages;
