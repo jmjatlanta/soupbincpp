@@ -122,8 +122,8 @@ TEST(SoupTests, StringsAreTruncatedAndPadded)
     EXPECT_EQ(msg.get_string(soupbintcp::login_request::USERNAME), "longus");
     msg.set_string(soupbintcp::login_request::USERNAME, "ab");
     EXPECT_EQ(msg.get_string(soupbintcp::login_request::USERNAME), "ab");
-    // the neighbouring field is untouched
-    EXPECT_EQ(msg.get_raw_byte(soupbintcp::login_request::PASSWORD.offset), 0);
+    // the neighbouring field is untouched: still blank
+    EXPECT_EQ(msg.get_raw_byte(soupbintcp::login_request::PASSWORD.offset), ' ');
 }
 
 TEST(SoupTests, MessagesCanBeCopied)
@@ -151,4 +151,67 @@ TEST(SoupTests, SetMessageRejectsOversizedPayload)
     // a 16 bit length covers the type byte plus 65534 bytes of payload
     EXPECT_NO_THROW(msg.set_message(std::vector<unsigned char>(0xFFFE)));
     EXPECT_THROW(msg.set_message(std::vector<unsigned char>(0xFFFF)), std::length_error);
+}
+
+static std::string field_bytes(const std::vector<unsigned char>& wire, const soupbintcp::message_record& mr)
+{
+    return std::string(wire.begin() + mr.offset, wire.begin() + mr.offset + mr.length);
+}
+
+TEST(SoupTests, LoginRequestIsSpacePadded)
+{
+    soupbintcp::login_request msg;
+    msg.set_string(soupbintcp::login_request::USERNAME, "ab");
+    msg.set_string(soupbintcp::login_request::PASSWORD, "pw");
+    msg.set_int(soupbintcp::login_request::REQUESTED_SEQUENCE_NUMBER, 5);
+    auto wire = msg.get_record_as_vec();
+    // spec 2.3.1: username and password padded on the right with spaces
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_request::USERNAME), "ab    ");
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_request::PASSWORD), "pw        ");
+    // all blanks: the current session
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_request::REQUESTED_SESSION), "          ");
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_request::REQUESTED_SEQUENCE_NUMBER), "                   5");
+    // a named session is padded like the one in Login Accepted
+    msg.set_string(soupbintcp::login_request::REQUESTED_SESSION, "ABC");
+    wire = msg.get_record_as_vec();
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_request::REQUESTED_SESSION), "       ABC");
+    // no NUL anywhere in the packet after the length
+    EXPECT_EQ(std::count(wire.begin() + 2, wire.end(), 0), 0);
+}
+
+TEST(SoupTests, LoginAcceptedIsLeftPadded)
+{
+    soupbintcp::login_accepted msg;
+    msg.set_string(soupbintcp::login_accepted::SESSION, "ABC");
+    msg.set_int(soupbintcp::login_accepted::SEQUENCE_NUMBER, 42);
+    auto wire = msg.get_record_as_vec();
+    // spec 2.2.1: both fields left padded with spaces
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_accepted::SESSION), "       ABC");
+    EXPECT_EQ(field_bytes(wire, soupbintcp::login_accepted::SEQUENCE_NUMBER), "                  42");
+    EXPECT_EQ(msg.get_string(soupbintcp::login_accepted::SESSION), "ABC");
+}
+
+TEST(SoupTests, NewPacketsHaveBlankFields)
+{
+    auto wire = soupbintcp::login_request().get_record_as_vec();
+    EXPECT_EQ(std::count(wire.begin() + 2, wire.end(), 0), 0);
+    wire = soupbintcp::login_accepted().get_record_as_vec();
+    EXPECT_EQ(std::count(wire.begin() + 2, wire.end(), 0), 0);
+}
+
+TEST(SoupTests, NulPaddedFieldsStillRead)
+{
+    // a login request from a peer that pads with NULs instead of spaces
+    soupbintcp::login_request out;
+    auto wire = out.get_record_as_vec();
+    auto put = [&wire](const soupbintcp::message_record& mr, const std::string& text) {
+        std::fill(wire.begin() + mr.offset, wire.begin() + mr.offset + mr.length, 0);
+        std::copy(text.begin(), text.end(), wire.begin() + mr.offset);
+    };
+    put(soupbintcp::login_request::USERNAME, "ab");
+    put(soupbintcp::login_request::REQUESTED_SESSION, "ABC");
+    soupbintcp::login_request in(wire.data());
+    EXPECT_EQ(in.get_string(soupbintcp::login_request::USERNAME), "ab");
+    EXPECT_EQ(in.get_string(soupbintcp::login_request::REQUESTED_SESSION), "ABC");
+    EXPECT_EQ(in.get_string(soupbintcp::login_request::PASSWORD), "");
 }

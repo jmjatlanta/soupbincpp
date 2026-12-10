@@ -18,6 +18,7 @@ class SoupBinConnection;
  */
 struct LoginDetails
 {
+    // as the client sent them, without padding. Compare them without regard to case (spec 2.3.1).
     std::string username;
     std::string password;
     std::string requestedSession;         // empty means the current session
@@ -301,3 +302,9 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
  * @returns the text with leading and trailing spaces and NULs removed
  */
 std::string soupbin_trim(const std::string& in);
+
+/***
+ * Compare without regard to case, as the spec requires for usernames and passwords (2.3.1)
+ * @returns true if the strings are equal ignoring ASCII case
+ */
+bool soupbin_iequals(const std::string& a, const std::string& b);

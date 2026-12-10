@@ -20,6 +20,10 @@ class SoupBinLoginVerifier
     virtual ~SoupBinLoginVerifier() = default;
     /***
      * Called on the server's io thread. Throwing counts as a failed login: the client is rejected.
+     * The spec makes usernames and passwords case-insensitive: compare them with soupbin_iequals(),
+     * or use CredentialVerifier, which does.
+     * @param username as the client sent it, without padding
+     * @param password as the client sent it, without padding
      */
     virtual bool IsValid(const std::string& username, const std::string& password) = 0;
 };
@@ -28,6 +32,40 @@ class AnonymousLoginVerifier : public SoupBinLoginVerifier
 {
     public:
     virtual bool IsValid(const std::string&, const std::string&) override { return true; }
+};
+
+/***
+ * Checks logins against a list of usernames and passwords, ignoring case in both (spec 2.3.1).
+ * Add every user before clients connect: IsValid runs on the server's io thread.
+ */
+class CredentialVerifier : public SoupBinLoginVerifier
+{
+    public:
+    /***
+     * @param username at most 6 characters, the size of the field
+     * @param password at most 10 characters
+     * @throws std::invalid_argument if either is too long to ever be sent
+     */
+    void add_user(const std::string& username, const std::string& password)
+    {
+        if (username.size() > soupbintcp::login_request::USERNAME.length ||
+                password.size() > soupbintcp::login_request::PASSWORD.length)
+            throw std::invalid_argument("usernames are at most 6 characters and passwords at most 10");
+        users[upper(username)] = password;
+    }
+    bool IsValid(const std::string& username, const std::string& password) override
+    {
+        auto itr = users.find(upper(username));
+        return itr != users.end() && soupbin_iequals(itr->second, password);
+    }
+
+    private:
+    static std::string upper(std::string text)
+    {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return (char)std::toupper(c); });
+        return text;
+    }
+    std::unordered_map<std::string, std::string> users; // keyed by the username in upper case
 };
 
 /***

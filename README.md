@@ -22,6 +22,7 @@ The protocol is defined in the
 | Each side accepts only the packets the other side may send, in the right state (no data before login, one login per connection); anything else closes the connection | ✅ Supported |
 | Only the server sends sequenced data; unsequenced data only after Login Accepted | ✅ Supported (enforced on both send and receive) |
 | Login with username and password (pluggable `SoupBinLoginVerifier`) | ✅ Supported |
+| Username and password are case-insensitive | ✅ Supported with the provided `CredentialVerifier`; a custom verifier should compare with `soupbin_iequals()` |
 | Login rejected, *not authorized* (`A`) or *session not available* (`S`) | ✅ Supported |
 | Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
 | Client tracks the session and next sequence number itself; unsequenced data is not counted | ✅ Supported |
@@ -30,7 +31,7 @@ The protocol is defined in the
 | End of Session ends the session for good: no rejoining it, and the next session starts again at 1 | ✅ Supported |
 | Heartbeat after one second with nothing sent, once logged in | ✅ Supported (interval configurable) |
 | Close the connection after 15 s with nothing received | ✅ Supported (timeout configurable, or off) |
-| Alpha fields padded with spaces | ⚠️ Padded with NULs on send. The server trims both from login fields |
+| Text fields padded with spaces: username and password on the right, sessions on the left | ✅ Supported (NUL padding from older peers is still read correctly) |
 | Bounded message store | ⚠️ The server keeps every sequenced message in memory until the session ends |
 
 ## Requirements
@@ -126,8 +127,11 @@ int main()
 
 Things to know:
 
-- **Login:** without a verifier the server accepts every login. Call
-  `server.set_login_verifier(&verifier)` with your own `SoupBinLoginVerifier` to check credentials.
+- **Login:** without a verifier the server accepts every login. To check credentials, use
+  `CredentialVerifier` (call `add_user(name, password)` for each user), or pass your own
+  `SoupBinLoginVerifier` to `server.set_login_verifier(&verifier)`. The spec makes usernames and
+  passwords case-insensitive, so `CredentialVerifier` ignores case, and a custom verifier should
+  compare with `soupbin_iequals()`.
 - **State:** `is_connected()` is true while the socket is open; `is_logged_in()` once the login has
   been accepted. After Login Accepted the connection records the session (`get_session_id()`) and
   counts sequenced messages (`next_sequence_number()`). Unsequenced data is not counted.
@@ -183,8 +187,8 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 54 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
-order, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
+There are 61 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+order, space padding, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
 session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, ending and starting sessions, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
 shutdown while clients are connected.
 

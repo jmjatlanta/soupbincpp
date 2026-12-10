@@ -260,13 +260,10 @@ TEST(SoupBinServerTests, UnknownPacketTypeDisconnects)
     EXPECT_TRUE(server_disconnects_after(server.port(), {0, 1, 'Q'}));
 }
 
-class PasswordVerifier : public SoupBinLoginVerifier
+class PasswordVerifier : public CredentialVerifier
 {
     public:
-    bool IsValid(const std::string& username, const std::string& password) override
-    {
-        return username == "test1" && password == "secret";
-    }
+    PasswordVerifier() { add_user("test1", "secret"); }
 };
 
 template<typename SERVER>
@@ -873,4 +870,36 @@ TEST(SoupBinServerTests, SessionIdsAreValidatedAndNeverReused)
     // padding around an id is not part of it
     server.start_session("  GHI ");
     EXPECT_EQ(server.session_id(), "GHI");
+}
+
+TEST(SoupBinServerTests, CredentialsAreCaseInsensitive)
+{
+    PasswordVerifier verifier;
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+    // spec 2.3.1: username and password are case-insensitive
+    MySoupBinClient upper(server.Address(), "TEST1", "SECRET");
+    EXPECT_TRUE(wait_for([&]() { return upper.client.connection().is_logged_in(); }));
+    MySoupBinClient mixed(server.Address(), "Test1", "sEcReT");
+    EXPECT_TRUE(wait_for([&]() { return mixed.client.connection().is_logged_in(); }));
+    MySoupBinClient wrong(server.Address(), "TEST1", "SECRET1");
+    EXPECT_TRUE(wait_for([&]() { return wrong.client.connection().rejectReason == 'A'; }));
+}
+
+TEST(SoupBinServerTests, CredentialVerifierChecksLengths)
+{
+    CredentialVerifier verifier;
+    EXPECT_THROW(verifier.add_user("toolong", "pw"), std::invalid_argument);
+    EXPECT_THROW(verifier.add_user("user", "elevenchars"), std::invalid_argument);
+    verifier.add_user("user", "tenchars10");
+    EXPECT_TRUE(verifier.IsValid("USER", "TENCHARS10"));
+    EXPECT_FALSE(verifier.IsValid("other", "tenchars10"));
+}
+
+TEST(SoupBinServerTests, IEqualsIgnoresCaseOnly)
+{
+    EXPECT_TRUE(soupbin_iequals("Secret", "sECRET"));
+    EXPECT_FALSE(soupbin_iequals("Secret", "Secret "));
+    EXPECT_FALSE(soupbin_iequals("abc", "abd"));
+    EXPECT_TRUE(soupbin_iequals("", ""));
 }

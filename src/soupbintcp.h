@@ -21,9 +21,16 @@ struct message_record
         INTEGER = 1,
         NUMERIC = 2, // a number, but written in ASCII
     };
+    // where the text of an ALPHA field sits; the rest of the field is spaces
+    enum class alignment
+    {
+        LEFT = 0, // text first, padded on the right
+        RIGHT = 1 // padded on the left, text last
+    };
     uint8_t offset = 0;
     uint8_t length = 0;
     field_type type;
+    alignment align = alignment::LEFT;
 };
 
 template<typename E>
@@ -98,26 +105,34 @@ struct message
             record[mr.offset + mr.length - 1 - i] = (unsigned char)(val >> (8 * i));
     }
     /***
-     * Copy text into a field. Text longer than the field is cut off, shorter text is padded with NULs.
+     * Copy text into a field, padded with spaces on the side the field's alignment says (spec 1.5:
+     * character fields are ASCII). Text longer than the field is cut off.
      */
     void set_string(const message_record& mr, const std::string& in)
     {
         check_fits(mr);
         size_t len = std::min<size_t>(in.size(), mr.length);
         auto field = record.begin() + mr.offset;
-        std::copy_n(in.begin(), len, field);
-        std::fill(field + len, field + mr.length, 0);
+        std::fill(field, field + mr.length, ' ');
+        auto start = mr.align == message_record::alignment::RIGHT ? field + (mr.length - len) : field;
+        std::copy_n(in.begin(), len, start);
     }
     /***
-     * @returns the text of a field, up to the first NUL
+     * @returns the text of a field without its padding. Both spaces and NULs count as padding,
+     * so a field from a peer that pads with NULs reads the same.
      */
     std::string get_string(const message_record& mr) const
     {
         if (!fits(mr))
             return "";
-        auto field = record.begin() + mr.offset;
-        auto end = std::find(field, field + mr.length, 0);
-        return std::string(field, end);
+        auto first = record.begin() + mr.offset;
+        auto last = first + mr.length;
+        auto is_padding = [](unsigned char c) { return c == ' ' || c == 0; };
+        while (first != last && is_padding(*first))
+            ++first;
+        while (last != first && is_padding(*(last - 1)))
+            --last;
+        return std::string(first, last);
     }
     /***
      * Replace the variable length data that follows the fixed fields
@@ -227,10 +242,15 @@ struct login_accepted : public message<LOGIN_ACCEPTED_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    static constexpr message_record SESSION{3, 10, message_record::field_type::ALPHA};
+    // spec 2.2.1: both left padded with spaces
+    static constexpr message_record SESSION{3, 10, message_record::field_type::ALPHA, message_record::alignment::RIGHT};
     static constexpr message_record SEQUENCE_NUMBER{13, 20, message_record::field_type::NUMERIC};
 
-    login_accepted() : message('A') {}
+    login_accepted() : message('A')
+    {
+        set_string(SESSION, "");
+        set_int(SEQUENCE_NUMBER, 0);
+    }
     login_accepted(const unsigned char* in) : message(in) {}
 };
 
@@ -285,12 +305,22 @@ struct login_request : public message<LOGIN_REQUEST_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
+    // spec 2.3.1: padded on the right with spaces
     static constexpr message_record USERNAME{3, 6, message_record::field_type::ALPHA};
     static constexpr message_record PASSWORD{9, 10, message_record::field_type::ALPHA};
-    static constexpr message_record REQUESTED_SESSION{19, 10, message_record::field_type::ALPHA};
+    // all blanks for the current session. The spec does not say which side to pad, so it is padded
+    // like the session in Login Accepted, and a client sends back the session as the server gave it.
+    static constexpr message_record REQUESTED_SESSION{
+            19, 10, message_record::field_type::ALPHA, message_record::alignment::RIGHT};
     static constexpr message_record REQUESTED_SEQUENCE_NUMBER{29, 20, message_record::field_type::NUMERIC};
 
-    login_request() : message('L') {}
+    login_request() : message('L')
+    {
+        set_string(USERNAME, "");
+        set_string(PASSWORD, "");
+        set_string(REQUESTED_SESSION, "");
+        set_int(REQUESTED_SEQUENCE_NUMBER, 0);
+    }
     login_request(const unsigned char* in) : message(in) {}
 };
 

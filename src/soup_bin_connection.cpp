@@ -1,6 +1,7 @@
 #include "soup_bin_connection.h"
 #include "soupbintcp.h"
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 SoupBinConnection::SoupBinConnection(boost::asio::ip::tcp::socket inSkt, SoupBinConnectionOwner* parent)
@@ -108,6 +109,13 @@ std::string soupbin_trim(const std::string& in)
     return in.substr(first, last - first + 1);
 }
 
+bool soupbin_iequals(const std::string& a, const std::string& b)
+{
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+        return std::toupper(x) == std::toupper(y);
+    });
+}
+
 std::string SoupBinConnection::get_session_id() const
 {
     std::scoped_lock lock(sessionIdMutex);
@@ -128,9 +136,10 @@ void SoupBinConnection::on_login_request(const soupbintcp::login_request& in)
         return;
     }
     LoginDetails details;
-    details.username = soupbin_trim(in.get_string(soupbintcp::login_request::USERNAME));
-    details.password = soupbin_trim(in.get_string(soupbintcp::login_request::PASSWORD));
-    details.requestedSession = soupbin_trim(in.get_string(soupbintcp::login_request::REQUESTED_SESSION));
+    // get_string strips the padding, spaces or NULs
+    details.username = in.get_string(soupbintcp::login_request::USERNAME);
+    details.password = in.get_string(soupbintcp::login_request::PASSWORD);
+    details.requestedSession = in.get_string(soupbintcp::login_request::REQUESTED_SESSION);
     details.requestedSequenceNumber = in.get_int(soupbintcp::login_request::REQUESTED_SEQUENCE_NUMBER);
     parent->on_login(this, details);
 }
@@ -145,11 +154,8 @@ void SoupBinConnection::require_side(bool server, const char* operation) const
 void SoupBinConnection::accept_login(const std::string& session, uint64_t nextSequenceNumber)
 {
     require_side(true, "accept_login");
-    // the session is left padded with spaces
-    std::stringstream ss;
-    ss << std::right << std::setw(soupbintcp::login_accepted::SESSION.length) << session;
-    soupbintcp::login_accepted msg;
-    msg.set_string(soupbintcp::login_accepted::SESSION, ss.str());
+    soupbintcp::login_accepted msg; // the field pads the session on the left, as the spec says
+    msg.set_string(soupbintcp::login_accepted::SESSION, session);
     msg.set_int(soupbintcp::login_accepted::SEQUENCE_NUMBER, nextSequenceNumber);
     boost::asio::post(
             strand, [this, self = keep_alive(), session, nextSequenceNumber, wire = msg.get_record_as_vec()]() mutable {
@@ -286,7 +292,7 @@ void SoupBinConnection::dispatch()
     case ('A'): // login accepted
     {
         soupbintcp::login_accepted msg(currentIncoming.data());
-        set_session_id(soupbin_trim(msg.get_string(soupbintcp::login_accepted::SESSION)));
+        set_session_id(msg.get_string(soupbintcp::login_accepted::SESSION));
         nextSeq = msg.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
         status = Status::LOGGED_IN;
         // heartbeats start now that we are logged in
