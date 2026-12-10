@@ -124,7 +124,7 @@ class MySoupBinClient
 {
     public:
     MySoupBinClient(const std::string& url, const std::string& user, const std::string& pw,
-            const std::string& sessionId = "", uint64_t nextSeqNum = 0)
+            const std::string& sessionId = "", uint64_t nextSeqNum = 1)
             : client(url, user, pw, sessionId, nextSeqNum)
     {}
     uint32_t GetNumClientHeartbeats() { return client.connection().numClientHeartbeats; }
@@ -480,7 +480,7 @@ TEST(SoupBinServerTests, BaseConnectionTracksSessionAndSequence)
     SoupBinServer<SoupBinConnection> server(0, "SESS1");
     send_text_to(server, "Old1");
     send_text_to(server, "Old2");
-    SoupBinClient<SoupBinConnection> client("127.0.0.1:" + std::to_string(server.port()), "test1", "password");
+    SoupBinClient<SoupBinConnection> client("127.0.0.1:" + std::to_string(server.port()), "test1", "password", "", 0);
     ASSERT_TRUE(wait_for([&]() { return client.connection().is_logged_in(); }));
     EXPECT_EQ(client.connection().get_session_id(), "SESS1");
     // 0 was requested, so counting starts with the next message the server generates
@@ -977,4 +977,51 @@ TEST(SoupBinServerTests, SendDebugNeedsAnOpenSocket)
     client.client.connection().logout();
     ASSERT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
     EXPECT_FALSE(client.client.send_debug("too late"));
+}
+
+/***
+ * A client connection that leaves the session and sequence number to the library's defaults
+ */
+class DefaultsConnection : public SoupBinConnection
+{
+    public:
+    DefaultsConnection(const std::string& url, const std::string& username, const std::string& password)
+            : SoupBinConnection(url, username, password)
+    {}
+    DefaultsConnection(boost::asio::ip::tcp::socket socket, SoupBinConnectionOwner* parent)
+            : SoupBinConnection(std::move(socket), parent)
+    {}
+    void on_sequenced_data(uint64_t, const soupbintcp::sequenced_data&) override { received++; }
+    std::atomic<uint32_t> received = 0;
+};
+
+TEST(SoupBinServerTests, DefaultLoginReplaysTheWholeSession)
+{
+    MySoupBinServer server;
+    send_text(server, "Old1");
+    send_text(server, "Old2");
+    // no sequence number given: the client asks for 1, the spec's usual first login, and gets both
+    SoupBinClient<DefaultsConnection> client(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return client.connection().received == 2u; }));
+    EXPECT_EQ(client.connection().next_sequence_number(), 3u);
+}
+
+TEST(SoupBinServerTests, ClientRejectsFieldsThatWouldBeCutOff)
+{
+    MySoupBinServer server;
+    using Client = SoupBinClient<MyConnection>;
+    EXPECT_THROW(Client(server.Address(), "user007", "pw", "", 1), std::invalid_argument);
+    EXPECT_THROW(Client(server.Address(), "user", "password11!", "", 1), std::invalid_argument);
+    EXPECT_THROW(Client(server.Address(), "user", "pw", "SESSION0011", 1), std::invalid_argument);
+    EXPECT_EQ(server.connection_count(), 0u);
+}
+
+TEST(SoupBinServerTests, CredentialsThatFillTheirFieldsArriveWhole)
+{
+    CredentialVerifier verifier;
+    verifier.add_user("user06", "password10");
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+    MySoupBinClient client(server.Address(), "user06", "password10");
+    EXPECT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
 }

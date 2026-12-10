@@ -74,14 +74,17 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
 
     /***
      * Create connection to a server from a client
-     * @param url the URL to connect to
-     * @param username the account to connect as
-     * @param password the credentials
-     * @param sessionId the session ID to use
-     * @param nextSequenceNo The next sequence number (for servers that support replay of sequenced messages)
+     * @param url the server, as host:port
+     * @param username the account to connect as, at most 6 characters
+     * @param password the credentials, at most 10 characters
+     * @param sessionId the session to log in to, at most 10 characters, or "" for the current one
+     * @param nextSequenceNo the first sequenced message wanted. The default, 1, replays the whole
+     * session, the spec's usual first login (1.2); 0 starts with the next message the server sends.
+     * @throws std::invalid_argument if a field is too long to send: it would be cut off, and the
+     * server would see a different login
      */
     SoupBinConnection(const std::string& url, const std::string& username, const std::string& password,
-            const std::string& sessionId = "", uint64_t nextSequenceNo = 0);
+            const std::string& sessionId = "", uint64_t nextSequenceNo = 1);
     /***
      * A connection from a client (this ctor used by a server).
      * The server must stop its io_context before stopping or destroying the connection.

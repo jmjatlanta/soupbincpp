@@ -22,6 +22,8 @@ The protocol is defined in the
 | Each side accepts only the packets the other side may send, in the right state (no data before login, one login per connection); anything else closes the connection | ✅ Supported |
 | Only the server sends sequenced data; unsequenced data only after Login Accepted | ✅ Supported (enforced on both send and receive) |
 | Login with username and password (pluggable `SoupBinLoginVerifier`) | ✅ Supported |
+| A new client asks for sequence number 1 by default, replaying the whole session (spec 1.2) | ✅ Supported (pass 0 to start with the next message) |
+| Usernames, passwords and sessions too long for their fields are refused, not cut off | ✅ Supported (the client constructor throws `std::invalid_argument`) |
 | Username and password are case-insensitive | ✅ Supported with the provided `CredentialVerifier`; a custom verifier should compare with `soupbin_iequals()` |
 | Login rejected, *not authorized* (`A`) or *session not available* (`S`) | ✅ Supported |
 | Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
@@ -136,6 +138,10 @@ Things to know:
 - **State:** `is_connected()` is true while the socket is open; `is_logged_in()` once the login has
   been accepted. After Login Accepted the connection records the session (`get_session_id()`) and
   counts sequenced messages (`next_sequence_number()`). Unsequenced data is not counted.
+- **First login:** a client asks for sequence number 1 unless told otherwise, so it receives the
+  whole session; pass 0 to start with the next message. A username over 6 characters, a password
+  over 10 or a session over 10 makes the client constructor throw `std::invalid_argument`, instead
+  of sending a login the server would read differently.
 - **Reconnecting:** create a new client with the old connection's `get_session_id()` and
   `next_sequence_number()`. The server replays everything from there, then carries on with live
   messages. After End of Session the client has already cleared its session and reset its next
@@ -193,7 +199,7 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 66 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+There are 69 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
 order, space padding, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
 session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, debug packets, ending and starting sessions, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
 shutdown while clients are connected.

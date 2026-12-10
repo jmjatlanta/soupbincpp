@@ -14,6 +14,7 @@ class SoupBinClient
     public:
     /***
      * @param args passed to the CONNECTION client constructor (url, username, password, sessionId, nextSequenceNo)
+     * @throws whatever that constructor throws, e.g. std::invalid_argument for a username that is too long
      */
     template<typename... ARGS>
     explicit SoupBinClient(ARGS&&... args) : conn(std::forward<ARGS>(args)...)

@@ -16,6 +16,14 @@ SoupBinConnection::SoupBinConnection(const std::string& url, const std::string& 
         : username(user), password(pw), localIsServer(false), nextSeq(nextSequenceNo), skt(io_context),
           strand(boost::asio::make_strand(skt.get_executor())), host(url), port("80"), sessionId(sessionId)
 {
+    auto check_length = [](const std::string& value, const soupbintcp::message_record& field, const char* name) {
+        if (value.size() > field.length)
+            throw std::invalid_argument(std::string(name) + " is longer than its " + std::to_string(field.length) +
+                                        " character field in the login request");
+    };
+    check_length(user, soupbintcp::login_request::USERNAME, "the username");
+    check_length(pw, soupbintcp::login_request::PASSWORD, "the password");
+    check_length(sessionId, soupbintcp::login_request::REQUESTED_SESSION, "the session id");
     size_t pos = url.find(":");
     if (pos != std::string::npos)
     {
