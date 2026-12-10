@@ -19,12 +19,15 @@ The protocol is defined in the
 |---|---|
 | All packet types: debug, login accepted/rejected, sequenced and unsequenced data, heartbeats, end of session, login, logout | ✅ Supported |
 | Big-endian lengths and sequence numbers; malformed or unknown packets close the connection | ✅ Supported |
+| Each side accepts only the packets the other side may send, in the right state (no data before login, one login per connection); anything else closes the connection | ✅ Supported |
+| Only the server sends sequenced data; unsequenced data only after Login Accepted | ✅ Supported (enforced on both send and receive) |
 | Login with username and password (pluggable `SoupBinLoginVerifier`) | ✅ Supported |
 | Login rejected, *not authorized* (`A`) or *session not available* (`S`) | ✅ Supported |
 | Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
-| Requested sequence number 0, or past the end, starts with the next message | ✅ Supported |
+| Client tracks the session and next sequence number itself; unsequenced data is not counted | ✅ Supported |
+| Requested sequence number 0, or past the end, starts with the next message generated | ✅ Supported (the spec's "most recently generated message" is read as the next one) |
 | Logout request and end of session | ✅ Supported |
-| Heartbeat after one second with nothing sent | ✅ Supported (interval configurable) |
+| Heartbeat after one second with nothing sent, once logged in | ✅ Supported (interval configurable) |
 | Close the connection after 15 s with nothing received | ✅ Supported (timeout configurable, or off) |
 | Alpha fields padded with spaces | ⚠️ Padded with NULs on send. The server trims both from login fields |
 | Bounded message store | ❌ The server keeps every sequenced message for replay, for the life of the session |
@@ -101,16 +104,11 @@ class Subscriber : public SoupBinConnection
     {}
 
     protected:
-    void on_login_accepted(const soupbintcp::login_accepted& msg) override
-    {
-        SoupBinConnection::on_login_accepted(msg);
-        // the server says which sequence number comes next; count from there
-        nextSeq = msg.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
-    }
-    void on_sequenced_data(const soupbintcp::sequenced_data& msg) override
+    // the connection counts sequence numbers itself and passes each message's number in
+    void on_sequenced_data(uint64_t sequenceNumber, const soupbintcp::sequenced_data& msg) override
     {
         auto payload = msg.get_message();
-        std::cout << "#" << get_next_seq() << ": " << std::string(payload.begin(), payload.end()) << '\n';
+        std::cout << "#" << sequenceNumber << ": " << std::string(payload.begin(), payload.end()) << '\n';
     }
 };
 
@@ -119,7 +117,7 @@ int main()
     SoupBinServer<Subscriber> server(0, "DEMO"); // port 0: the OS picks one
     SoupBinClient<Subscriber> client("127.0.0.1:" + std::to_string(server.port()), "user", "secret");
 
-    // ... once the client has logged in:
+    // ... once client.connection().is_logged_in():
     std::string text = "hello";
     server.send_sequenced(std::vector<unsigned char>(text.begin(), text.end()));
 }
@@ -129,10 +127,22 @@ Things to know:
 
 - **Login:** without a verifier the server accepts every login. Call
   `server.set_login_verifier(&verifier)` with your own `SoupBinLoginVerifier` to check credentials.
-- **Reconnecting:** pass the session id and the next sequence number you expect to the client
-  constructor. The server replays everything from there, then carries on with live messages.
-- **Sequence numbers:** the base class does not track the session or sequence number from Login
-  Accepted. Override `on_login_accepted` as above if your client needs them.
+- **State:** `is_connected()` is true while the socket is open; `is_logged_in()` once the login has
+  been accepted. After Login Accepted the connection records the session (`get_session_id()`) and
+  counts sequenced messages (`next_sequence_number()`). Unsequenced data is not counted.
+- **Reconnecting:** create a new client with the old connection's `get_session_id()` and
+  `next_sequence_number()`. The server replays everything from there, then carries on with live
+  messages.
+- **Sending:** `send_unsequenced()` returns `false` and sends nothing until the login has been
+  accepted. Server-only operations (`send_sequenced`, `accept_login`, `reject_login`, `end_session`)
+  throw `std::logic_error` on a client connection, and `logout` throws on a server-side one.
+- **Protocol errors:** a packet from the wrong side or at the wrong time closes the connection.
+  Override `on_protocol_error(reason)` to log why.
+- **Exceptions in your code:** if an `on_*` callback throws, that connection closes and
+  `on_callback_error(what)` reports it; the process and every other connection carry on. A login
+  verifier that throws rejects the login, and a connection constructor that throws drops that socket.
+- **Keeping messages:** the library stores nothing on the client. Override `on_sequenced_data` if
+  you want a log. The server keeps every sequenced message for replay.
 - **Heartbeat timing:** call `set_heartbeat_timing(interval, idleTimeout)` from your connection's
   constructor to change the 1 s heartbeat interval or the 15 s idle timeout.
 - **Ending a session:** `client.connection().logout()` from the client, or
@@ -166,9 +176,9 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 31 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+There are 49 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
 order, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
-heartbeats (and skipping them while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, end of session, malformed input and
+session and sequence tracking, heartbeats (only once logged in, and skipped while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, end of session, packets from the wrong side or at the wrong time, exceptions thrown from callbacks, malformed input and
 shutdown while clients are connected.
 
 CI runs the suite with GCC and Clang in debug, release, TSan and ASan/UBSan builds, with warnings

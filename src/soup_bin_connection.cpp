@@ -1,6 +1,7 @@
 #include "soup_bin_connection.h"
 #include "soupbintcp.h"
 #include <algorithm>
+#include <stdexcept>
 
 SoupBinConnection::SoupBinConnection(boost::asio::ip::tcp::socket inSkt, SoupBinConnectionOwner* parent)
         : localIsServer(true), skt(std::move(inSkt)), strand(boost::asio::make_strand(skt.get_executor())),
@@ -134,19 +135,38 @@ void SoupBinConnection::on_login_request(const soupbintcp::login_request& in)
     parent->on_login(this, details);
 }
 
+void SoupBinConnection::require_side(bool server, const char* operation) const
+{
+    if (localIsServer != server)
+        throw std::logic_error(
+                std::string(operation) + (server ? " is only for" : " is not for") + " a server side connection");
+}
+
 void SoupBinConnection::accept_login(const std::string& session, uint64_t nextSequenceNumber)
 {
+    require_side(true, "accept_login");
     // the session is left padded with spaces
     std::stringstream ss;
     ss << std::right << std::setw(soupbintcp::login_accepted::SESSION.length) << session;
     soupbintcp::login_accepted msg;
     msg.set_string(soupbintcp::login_accepted::SESSION, ss.str());
     msg.set_int(soupbintcp::login_accepted::SEQUENCE_NUMBER, nextSequenceNumber);
-    send(msg.get_record_as_vec());
+    boost::asio::post(
+            strand, [this, self = keep_alive(), session, nextSequenceNumber, wire = msg.get_record_as_vec()]() mutable {
+        if (!skt.is_open())
+            return;
+        set_session_id(soupbin_trim(session));
+        nextSeq = nextSequenceNumber;
+        status = Status::LOGGED_IN;
+        queue_write(std::move(wire));
+        // heartbeats start now that the client is logged in
+        schedule_heartbeat();
+    });
 }
 
 void SoupBinConnection::reject_login(char reason)
 {
+    require_side(true, "reject_login");
     soupbintcp::login_rejected msg;
     msg.set_raw_byte(soupbintcp::login_rejected::REJECT_REASON_CODE.offset, reason);
     boost::asio::post(strand, [this, self = keep_alive(), wire = msg.get_record_as_vec()]() mutable {
@@ -156,6 +176,7 @@ void SoupBinConnection::reject_login(char reason)
 
 void SoupBinConnection::end_session()
 {
+    require_side(true, "end_session");
     soupbintcp::end_of_session msg;
     boost::asio::post(strand, [this, self = keep_alive(), wire = msg.get_record_as_vec()]() mutable {
         send_then_close(std::move(wire));
@@ -164,6 +185,7 @@ void SoupBinConnection::end_session()
 
 void SoupBinConnection::logout()
 {
+    require_side(false, "logout");
     soupbintcp::logout_request msg;
     send(msg.get_record_as_vec());
 }
@@ -204,14 +226,18 @@ void SoupBinConnection::do_read_header()
             lastReceived = std::chrono::steady_clock::now();
             // an unknown packet type or impossible length means the stream
             // can no longer be trusted, so drop the connection
-            if (currentIncoming.decode_header() && currentIncoming.has_valid_length())
-            {
-                do_read_body();
-            }
+            char type = (char)currentIncoming.data()[2];
+            if (!currentIncoming.decode_header())
+                protocol_error(std::string("unknown packet type '") + type + "'");
+            else if (!currentIncoming.has_valid_length())
+                protocol_error("packet length of 0");
+            // checked before the body is read, so a misbehaving peer is cut off at once
+            else if (!packet_allowed(type))
+                protocol_error(std::string("packet type '") + type + "' is not allowed " +
+                               (localIsServer ? "from a client" : "from a server") +
+                               (status == Status::LOGGED_IN ? " after login" : " before login"));
             else
-            {
-                close_socket();
-            }
+                do_read_body();
         }
         else
         {
@@ -229,72 +255,175 @@ void SoupBinConnection::do_read_body()
             close_socket();
             return;
         }
-        // do_read_header already rejected unknown packet types
-        switch (currentIncoming.data()[2])
+        // user callbacks run from here: one that throws closes this connection, never the process
+        try
         {
-        // from server or client
-        case ('+'): // debug packet
-            on_debug(soupbintcp::debug_packet(currentIncoming.data()));
-            break;
-        // from server
-        case ('A'): // login accepted
-            on_login_accepted(soupbintcp::login_accepted(currentIncoming.data()));
-            break;
-        case ('J'): // login rejected, the server will close the connection
-            on_login_rejected(soupbintcp::login_rejected(currentIncoming.data()));
-            close_socket();
-            break;
-        case ('S'):
-            on_sequenced_data(soupbintcp::sequenced_data(currentIncoming.data()));
-            break;
-        case ('H'): // heartbeat coming from server
-            on_server_heartbeat(soupbintcp::server_heartbeat(currentIncoming.data()));
-            break;
-        case ('Z'): // server end of session
-            on_end_of_session(soupbintcp::end_of_session(currentIncoming.data()));
-            close_socket();
-            break;
-        // from client
-        case ('L'): // login request
-            on_login_request(soupbintcp::login_request(currentIncoming.data()));
-            break;
-        case ('U'):
-            on_unsequenced_data(soupbintcp::unsequenced_data(currentIncoming.data()));
-            break;
-        case ('R'):
-            on_client_heartbeat(soupbintcp::client_heartbeat(currentIncoming.data()));
-            break;
-        case ('O'): // the server ends the session by closing the connection
-            on_logout_request(soupbintcp::logout_request(currentIncoming.data()));
-            close_socket();
-            break;
+            dispatch();
+        }
+        catch (const std::exception& e)
+        {
+            callback_failed(e.what());
+        }
+        catch (...)
+        {
+            callback_failed("unknown exception");
         }
         if (skt.is_open())
             do_read_header();
     }));
 }
 
+void SoupBinConnection::dispatch()
+{
+    // do_read_header already rejected unknown packet types and packets from the wrong side
+    switch (currentIncoming.data()[2])
+    {
+    // from server or client
+    case ('+'): // debug packet
+        on_debug(soupbintcp::debug_packet(currentIncoming.data()));
+        break;
+    // from server
+    case ('A'): // login accepted
+    {
+        soupbintcp::login_accepted msg(currentIncoming.data());
+        set_session_id(soupbin_trim(msg.get_string(soupbintcp::login_accepted::SESSION)));
+        nextSeq = msg.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
+        status = Status::LOGGED_IN;
+        // heartbeats start now that we are logged in
+        schedule_heartbeat();
+        on_login_accepted(msg);
+        break;
+    }
+    case ('J'): // login rejected, the server will close the connection
+        on_login_rejected(soupbintcp::login_rejected(currentIncoming.data()));
+        close_socket();
+        break;
+    case ('S'): // each one takes the next sequence number, unsequenced data does not count
+        on_sequenced_data(nextSeq++, soupbintcp::sequenced_data(currentIncoming.data()));
+        break;
+    case ('H'): // heartbeat coming from server
+        on_server_heartbeat(soupbintcp::server_heartbeat(currentIncoming.data()));
+        break;
+    case ('Z'): // server end of session
+        on_end_of_session(soupbintcp::end_of_session(currentIncoming.data()));
+        close_socket();
+        break;
+    // from client
+    case ('L'): // login request
+        loginRequested = true;
+        on_login_request(soupbintcp::login_request(currentIncoming.data()));
+        break;
+    case ('U'): // from either side
+        on_unsequenced_data(soupbintcp::unsequenced_data(currentIncoming.data()));
+        break;
+    case ('R'):
+        on_client_heartbeat(soupbintcp::client_heartbeat(currentIncoming.data()));
+        break;
+    case ('O'): // the server ends the session by closing the connection
+        on_logout_request(soupbintcp::logout_request(currentIncoming.data()));
+        close_socket();
+        break;
+    }
+}
+
+void SoupBinConnection::callback_failed(const std::string& what)
+{
+    try
+    {
+        on_callback_error(what);
+    }
+    catch (...)
+    {
+        // the hook failed as well: there is nobody left to tell
+    }
+    close_socket();
+}
+
+bool SoupBinConnection::packet_allowed(char type) const
+{
+    const bool loggedIn = status == Status::LOGGED_IN;
+    if (localIsServer)
+    {
+        // the packets a client may send (spec 2.3), plus debug packets from either side (2.1)
+        switch (type)
+        {
+        case '+': // debug
+        case 'O': // logout, which closes the connection whenever it comes
+        case 'R': // client heartbeat, tolerated before login although the spec only requires it after
+            return true;
+        case 'L': // login request, only one per connection
+            return !loginRequested;
+        case 'U': // only after Login Accepted (spec 1.2)
+            return loggedIn;
+        default: // A, J, S, H and Z are only ever sent by a server
+            return false;
+        }
+    }
+    // the packets a server may send (spec 2.2)
+    switch (type)
+    {
+    case '+': // debug
+    case 'H': // server heartbeat
+        return true;
+    case 'A': // the answer to our login, so only while waiting for one
+    case 'J':
+        return !loggedIn;
+    case 'S': // data and the end of the session only follow Login Accepted
+    case 'U':
+    case 'Z':
+        return loggedIn;
+    default: // L, R and O are only ever sent by a client
+        return false;
+    }
+}
+
+void SoupBinConnection::protocol_error(const std::string& reason)
+{
+    try
+    {
+        on_protocol_error(reason);
+    }
+    catch (...)
+    {
+        // the connection is closing anyway
+    }
+    close_socket();
+}
+
 void SoupBinConnection::send_sequenced(uint64_t seqNo, const std::vector<unsigned char>& bytes)
 {
+    // only a server sends sequenced data (spec 1, 2.2.3)
+    require_side(true, "send_sequenced");
     soupbintcp::sequenced_data msg;
     msg.set_message(bytes);
-    boost::asio::post(strand, [this, self = keep_alive(), seqNo, bytes, wire = msg.get_record_as_vec()]() mutable {
-        // stored for repeats
-        messages.emplace(seqNo, bytes);
+    boost::asio::post(strand, [this, self = keep_alive(), seqNo, wire = msg.get_record_as_vec()]() mutable {
+        // not logged in yet (or any more): the server keeps the message, so a login can replay it
+        if (status != Status::LOGGED_IN)
+            return;
+        nextSeq = seqNo + 1;
         queue_write(std::move(wire));
     });
 }
 
 void SoupBinConnection::send_sequenced(const std::vector<unsigned char>& bytes)
 {
+    require_side(true, "send_sequenced");
     send_sequenced(get_next_seq(), bytes);
 }
 
-void SoupBinConnection::send_unsequenced(const std::vector<unsigned char>& bytes)
+bool SoupBinConnection::send_unsequenced(const std::vector<unsigned char>& bytes)
 {
+    // unsequenced data only flows after Login Accepted (spec 1.2)
+    if (!is_logged_in())
+        return false;
     soupbintcp::unsequenced_data msg;
     msg.set_message(bytes);
-    send(msg.get_record_as_vec());
+    boost::asio::post(strand, [this, self = keep_alive(), wire = msg.get_record_as_vec()]() mutable {
+        // the connection may have closed since the check above
+        if (status == Status::LOGGED_IN)
+            queue_write(std::move(wire));
+    });
+    return true;
 }
 
 void SoupBinConnection::send(const std::vector<unsigned char>& bytes)
@@ -356,9 +485,16 @@ void SoupBinConnection::schedule_heartbeat()
     // once closing, nothing more is sent, so waking up for a heartbeat would spin
     if (heartbeatsStopped || closeAfterWrite || !skt.is_open())
         return;
-    auto due = lastSent + heartbeatInterval;
+    // heartbeats only flow once logged in, but an idle peer is dropped either way
+    bool sendsHeartbeats = status == Status::LOGGED_IN;
+    if (!sendsHeartbeats && idleTimeout.count() == 0)
+        return; // nothing to wait for until the login is accepted, which schedules again
+    auto due = std::chrono::steady_clock::time_point::max();
+    if (sendsHeartbeats)
+        due = lastSent + heartbeatInterval;
     if (idleTimeout.count() > 0)
         due = std::min(due, lastReceived + idleTimeout);
+    // replaces any wait already pending, whose handler then sees operation_aborted
     heartbeatTimer.expires_at(due);
     heartbeatTimer.async_wait(
             boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec) {
@@ -379,7 +515,7 @@ void SoupBinConnection::on_heartbeat_timer()
         close_socket();
         return;
     }
-    if (now - lastSent >= heartbeatInterval)
+    if (status == Status::LOGGED_IN && now - lastSent >= heartbeatInterval)
     {
         if (localIsServer)
             queue_write(soupbintcp::server_heartbeat().get_record_as_vec());

@@ -19,23 +19,19 @@ class Subscriber : public SoupBinConnection
             : SoupBinConnection(std::move(socket), owner)
     {}
 
-    std::atomic<bool> loggedIn = false;
     std::atomic<int> received = 0;
 
     protected:
-    void on_login_accepted(const soupbintcp::login_accepted& msg) override
+    // the connection has already recorded the session and the next sequence number
+    void on_login_accepted(const soupbintcp::login_accepted&) override
     {
-        SoupBinConnection::on_login_accepted(msg);
-        // the server says which sequence number comes next; count from there
-        nextSeq = msg.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
-        std::cout << "logged in to session " << soupbin_trim(msg.get_string(soupbintcp::login_accepted::SESSION))
+        std::cout << "logged in to session " << get_session_id() << ", next message is #" << next_sequence_number()
                   << '\n';
-        loggedIn = true;
     }
-    void on_sequenced_data(const soupbintcp::sequenced_data& msg) override
+    void on_sequenced_data(uint64_t sequenceNumber, const soupbintcp::sequenced_data& msg) override
     {
         auto payload = msg.get_message();
-        std::cout << "#" << get_next_seq() << ": " << std::string(payload.begin(), payload.end()) << '\n';
+        std::cout << "#" << sequenceNumber << ": " << std::string(payload.begin(), payload.end()) << '\n';
         ++received;
     }
 };
@@ -46,7 +42,7 @@ int main()
     SoupBinServer<Subscriber> server(0, "DEMO");
     SoupBinClient<Subscriber> client("127.0.0.1:" + std::to_string(server.port()), "user", "secret");
 
-    while (!client.connection().loggedIn)
+    while (!client.connection().is_logged_in())
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     for (std::string text : {"first", "second", "third"})

@@ -65,9 +65,10 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     public:
     enum class Status
     {
-        CONNECTING,
-        CONNECTED,
-        DISCONNECTED
+        CONNECTING,  // the client is opening the socket
+        CONNECTED,   // the socket is open, the login has not been accepted yet
+        LOGGED_IN,   // the login was accepted, sequenced data and heartbeats flow
+        DISCONNECTED // the socket is closed
     };
 
     /***
@@ -111,28 +112,34 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     void stop_heartbeat();
 
     /***
-     * Stores message for repeats, plus sends it
-     * @param seqNo the sequence number
+     * (server side) send a sequenced message. The server keeps its own copy for replay, so a message
+     * sent while the client is not logged in is dropped here and can be replayed later.
+     * @param seqNo the message's sequence number; the connection's next sequence number becomes seqNo + 1
      * @param bytes the data
+     * @throws std::logic_error on a client connection: only a server sends sequenced data
     */
     virtual void send_sequenced(uint64_t seqNo, const std::vector<unsigned char>& bytes);
 
     /****
-     * send a message, use the next sequence number
+     * (server side) send a message, use the next sequence number
      * @param bytes the message
+     * @throws std::logic_error on a client connection
     */
     virtual void send_sequenced(const std::vector<unsigned char>& bytes);
 
     /*****
-     * @brief send an unsequenced message
+     * @brief send an unsequenced message. Delivery is best effort (spec 2.2.4): it is lost if the
+     * connection drops before it is written.
      * @param bytes the message
+     * @returns false, and sends nothing, if the login has not been accepted
     */
-    void send_unsequenced(const std::vector<unsigned char>& bytes);
+    bool send_unsequenced(const std::vector<unsigned char>& bytes);
 
     /****
      * @brief (server side) tell the client its login worked
      * @param session the session id
      * @param nextSequenceNumber the sequence number of the next sequenced message the client will receive
+     * @throws std::logic_error on a client connection (as do reject_login and end_session)
      */
     void accept_login(const std::string& session, uint64_t nextSequenceNumber);
 
@@ -149,17 +156,19 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
 
     /****
      * @brief (client side) ask the server to log out. The server then closes the connection.
+     * @throws std::logic_error on a server side connection
      */
     void logout();
 
     /***
-     * @param increment TRUE if the number should be incremented due to this call
-     * @returns the next sequence number
+     * A client counts the sequenced messages it receives, starting from the number in Login Accepted.
+     * To resume after a disconnect, log in again with get_session_id() and this number.
+     * @returns the sequence number of the next sequenced message to be received (client) or sent (server)
     */
-    uint64_t get_next_seq(bool increment = true);
+    uint64_t next_sequence_number() const { return nextSeq; }
 
     /*****
-     * @returns the session id for this object
+     * @returns the session id, without padding: the one requested until a login is accepted, then the server's
     */
     std::string get_session_id() const;
 
@@ -168,18 +177,33 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
      */
     void close();
 
-    bool is_connected() const { return status == Status::CONNECTED; }
+    /***
+     * @returns true while the socket is open, whether or not the login has been accepted
+     */
+    bool is_connected() const
+    {
+        Status s = status;
+        return s == Status::CONNECTED || s == Status::LOGGED_IN;
+    }
+    /***
+     * @returns true once the login has been accepted, until the connection closes
+     */
+    bool is_logged_in() const { return status == Status::LOGGED_IN; }
 
     public:
     std::atomic<Status> status = Status::CONNECTING;
 
     protected:
-    // these are called on the strand when messages come in.
+    // These are called on the strand when messages come in. The connection updates its own state
+    // (status, session, sequence number) before calling them, so overrides need not call the base.
     // After a login rejected, logout request or end of session the connection closes itself.
     virtual void on_debug(const soupbintcp::debug_packet&) {}
-    virtual void on_login_accepted(const soupbintcp::login_accepted&) { status = Status::CONNECTED; }
+    virtual void on_login_accepted(const soupbintcp::login_accepted&) {}
     virtual void on_login_rejected(const soupbintcp::login_rejected&) {}
-    virtual void on_sequenced_data(const soupbintcp::sequenced_data&) {}
+    /***
+     * @param sequenceNumber the message's sequence number, counted from the one in Login Accepted
+     */
+    virtual void on_sequenced_data(uint64_t /* sequenceNumber */, const soupbintcp::sequenced_data&) {}
     virtual void on_unsequenced_data(const soupbintcp::unsequenced_data&) {}
     // by default passes the request to the owner (the server) to accept or reject
     virtual void on_login_request(const soupbintcp::login_request& in);
@@ -187,7 +211,24 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) {}
     virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) {}
     virtual void on_end_of_session(const soupbintcp::end_of_session&) {}
+    /***
+     * The other side broke the protocol: an unknown packet type, a bad length, a packet only this side
+     * may send, or a packet in the wrong state (e.g. data before login). The connection closes next.
+     * @param reason what was wrong, for logging
+     */
+    virtual void on_protocol_error(const std::string& /* reason */) {}
+    /***
+     * One of this connection's on_* callbacks threw. The connection closes next; the process carries on.
+     * An exception thrown from here (or from on_protocol_error) is ignored.
+     * @param what the exception's what(), or "unknown exception"
+     */
+    virtual void on_callback_error(const std::string& /* what */) {}
     void set_session_id(const std::string& id);
+    /***
+     * @param increment true to move on to the following number
+     * @returns the next sequence number, as it was before any increment
+    */
+    uint64_t get_next_seq(bool increment = true);
     /***
      * Change the heartbeat timing. Call it from the derived class's constructor, before start().
      * @param heartbeatInterval send a heartbeat after this long with nothing sent (default 1 s)
@@ -210,20 +251,31 @@ class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
     void send_then_close(std::vector<unsigned char> bytes);
     void close_socket();
     void schedule_heartbeat();
+    /***
+     * @returns true if the other side may send this packet type in the connection's current state
+     */
+    bool packet_allowed(char type) const;
+    void dispatch(); // hand the packet in currentIncoming to its on_* callback
+    void callback_failed(const std::string& what);
+    void protocol_error(const std::string& reason);
+    /***
+     * @throws std::logic_error if this connection is not on the given side
+     */
+    void require_side(bool server, const char* operation) const;
     void on_heartbeat_timer();
 
     protected:
     const std::string username;
     const std::string password;
     const bool localIsServer = false;
-    std::atomic<uint64_t> nextSeq = 0;
-    std::unordered_map<uint64_t, std::vector<unsigned char>> messages; // only touched on the strand
-    boost::asio::io_context io_context;                                // only used by clients, servers share theirs
+    std::atomic<uint64_t> nextSeq = 0;  // written on the strand, read from anywhere
+    boost::asio::io_context io_context; // only used by clients, servers share theirs
     boost::asio::ip::tcp::socket skt;
     boost::asio::strand<boost::asio::any_io_executor> strand;
     std::thread readerThread;
     std::deque<std::vector<unsigned char>> write_msgs; // only touched on the strand
     bool closeAfterWrite = false;                      // only touched on the strand
+    bool loginRequested = false;                       // server side: a login request has arrived, on the strand
     soupbintcp::incoming_message currentIncoming;      // only touched on the strand
     SoupBinConnectionOwner* parent = nullptr;
 

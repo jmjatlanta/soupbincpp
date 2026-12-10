@@ -24,7 +24,10 @@ class SoupBinClient
     SoupBinClient(const SoupBinClient&) = delete;
     SoupBinClient& operator=(const SoupBinClient&) = delete;
 
-    void send_unsequenced(const std::vector<unsigned char>& bytes) { conn.send_unsequenced(bytes); }
+    /***
+     * @returns false, and sends nothing, until the login has been accepted
+     */
+    bool send_unsequenced(const std::vector<unsigned char>& bytes) { return conn.send_unsequenced(bytes); }
 
     CONNECTION& connection() { return conn; }
     const CONNECTION& connection() const { return conn; }

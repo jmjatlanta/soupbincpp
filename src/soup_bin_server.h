@@ -15,7 +15,7 @@ class SoupBinLoginVerifier
     public:
     virtual ~SoupBinLoginVerifier() = default;
     /***
-     * Called on the server's io thread
+     * Called on the server's io thread. Throwing counts as a failed login: the client is rejected.
      */
     virtual bool IsValid(const std::string& username, const std::string& password) = 0;
 };
@@ -159,9 +159,15 @@ class SoupBinServer
                 return;
             if (!ec)
             {
-                auto conn = std::make_shared<CONNECTION>(std::move(socket), &owner);
-                conn->start();
-                connections.push_back(std::move(conn));
+                // the connection class is user code: if it throws, drop this socket and keep accepting
+                try
+                {
+                    auto conn = std::make_shared<CONNECTION>(std::move(socket), &owner);
+                    conn->start();
+                    connections.push_back(std::move(conn));
+                }
+                catch (...)
+                {}
             }
             do_accept();
         }));
@@ -182,7 +188,7 @@ class SoupBinServer
         auto conn = find(raw);
         if (conn == nullptr || subscribed.count(raw) != 0)
             return; // gone, or already logged in
-        if (loginVerifier != nullptr && !loginVerifier->IsValid(details.username, details.password))
+        if (loginVerifier != nullptr && !verify(details))
         {
             conn->reject_login('A');
             return;
@@ -206,6 +212,21 @@ class SoupBinServer
                 conn->send_sequenced(itr->first, itr->second);
         }
         subscribed.insert(raw);
+    }
+
+    /***
+     * @returns the verifier's answer; an exception counts as a refusal
+     */
+    bool verify(const LoginDetails& details)
+    {
+        try
+        {
+            return loginVerifier->IsValid(details.username, details.password);
+        }
+        catch (...)
+        {
+            return false;
+        }
     }
 
     void handle_closed(SoupBinConnection* raw)

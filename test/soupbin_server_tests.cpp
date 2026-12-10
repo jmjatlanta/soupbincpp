@@ -36,19 +36,15 @@ class MyConnection : public SoupBinConnection
     // the on_* callbacks run on the io thread, the getters on the test thread
     virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) override { numClientHeartbeats++; }
     virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) override { numServerHeartbeats++; }
-    virtual void on_login_accepted(const soupbintcp::login_accepted& in) override
-    {
-        nextSeq = in.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
-        set_session_id(in.get_string(soupbintcp::login_accepted::SESSION));
-    }
     void on_login_rejected(const soupbintcp::login_rejected& in) override
     {
         rejectReason = (char)in.get_raw_byte(soupbintcp::login_rejected::REJECT_REASON_CODE.offset);
     }
     void on_end_of_session(const soupbintcp::end_of_session&) override { endOfSession = true; }
-    void on_sequenced_data(const soupbintcp::sequenced_data& in) override
+    void on_unsequenced_data(const soupbintcp::unsequenced_data&) override { numUnsequenced++; }
+    void on_protocol_error(const std::string&) override { numProtocolErrors++; }
+    void on_sequenced_data(uint64_t seq, const soupbintcp::sequenced_data& in) override
     {
-        uint64_t seq = get_next_seq();
         std::scoped_lock lock(receivedMutex);
         received.emplace(seq, in.get_message());
     }
@@ -61,6 +57,8 @@ class MyConnection : public SoupBinConnection
     std::atomic<uint32_t> numServerHeartbeats = 0;
     std::atomic<char> rejectReason = 0;
     std::atomic<bool> endOfSession = false;
+    std::atomic<uint32_t> numUnsequenced = 0;
+    std::atomic<uint32_t> numProtocolErrors = 0;
 
     private:
     std::mutex receivedMutex;
@@ -90,6 +88,15 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
             return total;
         });
     }
+    uint32_t GetNumUnsequenced()
+    {
+        return with_connections([](const auto& conns) {
+            uint32_t total = 0;
+            for (auto& c : conns)
+                total += c->numUnsequenced;
+            return total;
+        });
+    }
     std::string Address() { return "127.0.0.1:" + std::to_string(port()); }
 };
 class MySoupBinClient
@@ -101,7 +108,7 @@ class MySoupBinClient
     {}
     uint32_t GetNumClientHeartbeats() { return client.connection().numClientHeartbeats; }
     uint32_t GetNumServerHeartbeats() { return client.connection().numServerHeartbeats; }
-    uint64_t GetCurrentSequenceNo() { return client.connection().get_next_seq(false); }
+    uint64_t GetCurrentSequenceNo() { return client.connection().next_sequence_number(); }
     std::string GetSessionId() { return client.connection().get_session_id(); }
     std::string GetMessage(uint64_t msgNo)
     {
@@ -262,6 +269,12 @@ class PasswordVerifier : public SoupBinLoginVerifier
     }
 };
 
+template<typename SERVER>
+static void send_text_to(SERVER& server, const std::string& msg)
+{
+    server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
+}
+
 static void send_text(MySoupBinServer& server, const std::string& msg)
 {
     server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
@@ -273,7 +286,7 @@ TEST(SoupBinServerTests, LoginVerifierAcceptsGoodPassword)
     MySoupBinServer server;
     server.set_login_verifier(&verifier);
     MySoupBinClient client(server.Address(), "test1", "secret");
-    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "       ABC"; }));
+    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "ABC"; }));
     send_text(server, "Hello");
     EXPECT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
     EXPECT_EQ(client.client.connection().rejectReason, 0);
@@ -307,7 +320,7 @@ TEST(SoupBinServerTests, MatchingSessionAccepted)
 {
     MySoupBinServer server(0, "ABC");
     MySoupBinClient client(server.Address(), "test1", "password", "ABC", 0);
-    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "       ABC"; }));
+    EXPECT_TRUE(wait_for([&]() { return client.GetSessionId() == "ABC"; }));
     EXPECT_EQ(client.client.connection().rejectReason, 0);
 }
 
@@ -441,4 +454,336 @@ TEST(SoupBinServerTests, HeartbeatsKeepIdleConnectionsOpen)
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     EXPECT_TRUE(client.connection().is_connected());
     EXPECT_EQ(server.connection_count(), 1u);
+}
+
+TEST(SoupBinServerTests, BaseConnectionTracksSessionAndSequence)
+{
+    // no overrides at all: the library itself follows the session and the sequence numbers
+    SoupBinServer<SoupBinConnection> server(0, "SESS1");
+    send_text_to(server, "Old1");
+    send_text_to(server, "Old2");
+    SoupBinClient<SoupBinConnection> client("127.0.0.1:" + std::to_string(server.port()), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.connection().is_logged_in(); }));
+    EXPECT_EQ(client.connection().get_session_id(), "SESS1");
+    // 0 was requested, so counting starts with the next message the server generates
+    EXPECT_EQ(client.connection().next_sequence_number(), 3u);
+    send_text_to(server, "New3");
+    send_text_to(server, "New4");
+    EXPECT_TRUE(wait_for([&]() { return client.connection().next_sequence_number() == 5u; }));
+}
+
+TEST(SoupBinServerTests, UnsequencedDataIsNotCounted)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    std::string text = "Unsequenced";
+    server.send_unsequenced(std::vector<unsigned char>(text.begin(), text.end()));
+    send_text(server, "Sequenced1");
+    EXPECT_TRUE(wait_for([&]() { return client.GetMessages().size() == 1; }));
+    EXPECT_EQ(client.GetMessage(1), "Sequenced1");
+    EXPECT_EQ(client.GetCurrentSequenceNo(), 2u);
+}
+
+TEST(SoupBinServerTests, LoggedInStateFollowsTheLogin)
+{
+    PasswordVerifier verifier;
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+
+    MySoupBinClient rejected(server.Address(), "test1", "wrong");
+    EXPECT_TRUE(wait_for([&]() { return rejected.client.connection().rejectReason == 'A'; }));
+    EXPECT_FALSE(rejected.client.connection().is_logged_in());
+
+    MySoupBinClient accepted(server.Address(), "test1", "secret");
+    EXPECT_TRUE(wait_for([&]() { return accepted.client.connection().is_logged_in(); }));
+    EXPECT_TRUE(accepted.client.connection().is_connected());
+    accepted.client.connection().logout();
+    EXPECT_TRUE(wait_for([&]() { return !accepted.client.connection().is_connected(); }));
+    EXPECT_FALSE(accepted.client.connection().is_logged_in());
+}
+
+TEST(SoupBinServerTests, NoHeartbeatsBeforeLogin)
+{
+    MySoupBinServer server;
+    // connect without logging in, and listen for longer than a heartbeat interval
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::socket skt(ctx);
+    skt.connect(boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), server.port()));
+    std::array<unsigned char, 256> buf;
+    size_t received = 0;
+    skt.async_read_some(
+            boost::asio::buffer(buf), [&](boost::system::error_code ec, std::size_t n) { received = ec ? 0 : n; });
+    ctx.run_for(std::chrono::milliseconds(1500));
+    // the first thing a server sends must be the answer to a login
+    EXPECT_EQ(received, 0u);
+}
+
+static std::vector<unsigned char> packet(char type)
+{
+    return {0, 1, (unsigned char)type};
+}
+
+static std::vector<unsigned char> login_accepted_packet()
+{
+    soupbintcp::login_accepted msg;
+    msg.set_string(soupbintcp::login_accepted::SESSION, "       ABC");
+    msg.set_int(soupbintcp::login_accepted::SEQUENCE_NUMBER, 1);
+    return msg.get_record_as_vec();
+}
+
+static std::vector<unsigned char> concat(std::vector<unsigned char> a, const std::vector<unsigned char>& b)
+{
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+TEST(SoupBinServerTests, ServerRejectsPacketsOnlyAServerSends)
+{
+    MySoupBinServer server;
+    for (char type : {'A', 'J', 'S', 'H', 'Z'})
+        EXPECT_TRUE(server_disconnects_after(server.port(), packet(type))) << "packet type " << type;
+}
+
+TEST(SoupBinServerTests, ServerRejectsDataBeforeLogin)
+{
+    MySoupBinServer server;
+    EXPECT_TRUE(server_disconnects_after(server.port(), packet('U')));
+}
+
+TEST(SoupBinServerTests, ServerRejectsSecondLoginRequest)
+{
+    MySoupBinServer server;
+    soupbintcp::login_request login;
+    login.set_string(soupbintcp::login_request::USERNAME, "test1");
+    EXPECT_TRUE(server_disconnects_after(server.port(), concat(login.get_record_as_vec(), login.get_record_as_vec())));
+}
+
+TEST(SoupBinServerTests, ServerReceivesUnsequencedDataAfterLogin)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    std::vector<unsigned char> data{'h', 'i'};
+    ASSERT_TRUE(wait_for([&]() { return client.client.connection().is_logged_in(); }));
+    EXPECT_TRUE(client.client.send_unsequenced(data));
+    EXPECT_TRUE(wait_for([&]() { return server.GetNumUnsequenced() == 1; }));
+}
+
+struct FakeServerResult
+{
+    bool disconnected = false;
+    uint32_t protocolErrors = 0;
+    uint64_t nextSequenceNumber = 0;
+};
+
+/***
+ * Accept one client, read its login request, answer with the given bytes,
+ * then report what the client made of them
+ */
+static FakeServerResult client_receives(const std::vector<unsigned char>& bytes)
+{
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::acceptor acceptor(ctx, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
+    boost::asio::ip::tcp::socket peer(ctx);
+    SoupBinClient<MyConnection> client(
+            "127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()), "test1", "password", "", 0);
+    acceptor.accept(peer);
+    std::array<unsigned char, soupbintcp::LOGIN_REQUEST_LEN> login;
+    boost::asio::read(peer, boost::asio::buffer(login));
+    boost::asio::write(peer, boost::asio::buffer(bytes));
+
+    FakeServerResult result;
+    result.disconnected =
+            wait_for([&]() { return !client.connection().is_connected(); }, std::chrono::milliseconds(1000));
+    result.protocolErrors = client.connection().numProtocolErrors;
+    result.nextSequenceNumber = client.connection().next_sequence_number();
+    return result;
+}
+
+TEST(SoupBinServerTests, ClientAcceptsDataAfterLogin)
+{
+    // the control case for the tests below
+    auto result = client_receives(concat(login_accepted_packet(), packet('S')));
+    EXPECT_FALSE(result.disconnected);
+    EXPECT_EQ(result.protocolErrors, 0u);
+    EXPECT_EQ(result.nextSequenceNumber, 2u);
+}
+
+TEST(SoupBinServerTests, ClientRejectsPacketsOnlyAClientSends)
+{
+    for (char type : {'L', 'R', 'O'})
+    {
+        auto result = client_receives(concat(login_accepted_packet(), packet(type)));
+        EXPECT_TRUE(result.disconnected) << "packet type " << type;
+        EXPECT_EQ(result.protocolErrors, 1u) << "packet type " << type;
+    }
+}
+
+TEST(SoupBinServerTests, ClientRejectsDataBeforeLogin)
+{
+    for (char type : {'S', 'U', 'Z'})
+    {
+        auto result = client_receives(packet(type));
+        EXPECT_TRUE(result.disconnected) << "packet type " << type;
+        EXPECT_EQ(result.protocolErrors, 1u) << "packet type " << type;
+    }
+}
+
+TEST(SoupBinServerTests, ClientRejectsSecondLoginAnswer)
+{
+    auto result = client_receives(concat(login_accepted_packet(), login_accepted_packet()));
+    EXPECT_TRUE(result.disconnected);
+    EXPECT_EQ(result.protocolErrors, 1u);
+}
+
+TEST(SoupBinServerTests, SideSpecificOperationsThrowOnTheWrongSide)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    auto& conn = client.client.connection();
+    std::vector<unsigned char> data{'x'};
+    // only a server sends sequenced data, accepts or rejects logins and ends sessions
+    EXPECT_THROW(conn.send_sequenced(data), std::logic_error);
+    EXPECT_THROW(conn.send_sequenced(1, data), std::logic_error);
+    EXPECT_THROW(conn.accept_login("ABC", 1), std::logic_error);
+    EXPECT_THROW(conn.reject_login('A'), std::logic_error);
+    EXPECT_THROW(conn.end_session(), std::logic_error);
+    // and only a client logs out
+    boost::asio::io_context ctx;
+    MyConnection serverSide(boost::asio::ip::tcp::socket(ctx), nullptr);
+    EXPECT_THROW(serverSide.logout(), std::logic_error);
+}
+
+TEST(SoupBinServerTests, UnsequencedDataWaitsForLogin)
+{
+    // a server that accepts the connection but never answers the login
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::acceptor acceptor(ctx, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
+    boost::asio::ip::tcp::socket silent(ctx);
+    SoupBinClient<MyConnection> client(
+            "127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()), "test1", "password", "", 0);
+    acceptor.accept(silent);
+    ASSERT_TRUE(wait_for([&]() { return client.connection().is_connected(); }));
+    EXPECT_FALSE(client.send_unsequenced({'x'}));
+}
+
+/***
+ * A connection whose data callbacks throw
+ */
+class ThrowingConnection : public MyConnection
+{
+    public:
+    ThrowingConnection(boost::asio::ip::tcp::socket socket, SoupBinConnectionOwner* parent)
+            : MyConnection(std::move(socket), parent)
+    {}
+    ThrowingConnection(const std::string& url, const std::string& username, const std::string& password)
+            : MyConnection(url, username, password, "", 0)
+    {}
+    void on_sequenced_data(uint64_t, const soupbintcp::sequenced_data&) override
+    {
+        throw std::runtime_error("sequenced data callback failed");
+    }
+    // not derived from std::exception
+    void on_unsequenced_data(const soupbintcp::unsequenced_data&) override { throw 42; }
+    void on_callback_error(const std::string& what) override
+    {
+        numCallbackErrors++;
+        std::scoped_lock lock(errorMutex);
+        lastError = what;
+    }
+    std::string LastError()
+    {
+        std::scoped_lock lock(errorMutex);
+        return lastError;
+    }
+    std::atomic<uint32_t> numCallbackErrors = 0;
+
+    private:
+    std::mutex errorMutex;
+    std::string lastError;
+};
+
+TEST(SoupBinServerTests, ClientCallbackExceptionClosesOnlyThatConnection)
+{
+    MySoupBinServer server;
+    SoupBinClient<ThrowingConnection> failing(server.Address(), "test1", "password");
+    MySoupBinClient healthy(server.Address(), "test2", "password");
+    ASSERT_TRUE(wait_for(
+            [&]() { return failing.connection().is_logged_in() && healthy.client.connection().is_logged_in(); }));
+    send_text(server, "Hello");
+    EXPECT_TRUE(wait_for([&]() { return !failing.connection().is_connected(); }));
+    EXPECT_EQ(failing.connection().numCallbackErrors, 1u);
+    EXPECT_EQ(failing.connection().LastError(), "sequenced data callback failed");
+    // the other client, and the server, carry on
+    EXPECT_TRUE(wait_for([&]() { return healthy.GetMessages().size() == 1; }));
+    EXPECT_TRUE(healthy.client.connection().is_logged_in());
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 1; }));
+}
+
+TEST(SoupBinServerTests, ServerCallbackExceptionClosesOnlyThatConnection)
+{
+    SoupBinServer<ThrowingConnection> server(0);
+    std::string address = "127.0.0.1:" + std::to_string(server.port());
+    MySoupBinClient failing(address, "test1", "password");
+    MySoupBinClient healthy(address, "test2", "password");
+    ASSERT_TRUE(wait_for([&]() {
+        return failing.client.connection().is_logged_in() && healthy.client.connection().is_logged_in();
+    }));
+    // the server side callback for unsequenced data throws a non-standard exception
+    EXPECT_TRUE(failing.client.send_unsequenced({'x'}));
+    EXPECT_TRUE(wait_for([&]() { return !failing.client.connection().is_connected(); }));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 1; }));
+    // the server still serves the other client
+    server.send_sequenced({'o', 'k'});
+    EXPECT_TRUE(wait_for([&]() { return healthy.GetMessages().size() == 1; }));
+}
+
+class ThrowingVerifier : public SoupBinLoginVerifier
+{
+    public:
+    bool IsValid(const std::string&, const std::string&) override { throw std::runtime_error("verifier failed"); }
+};
+
+TEST(SoupBinServerTests, VerifierExceptionRejectsLogin)
+{
+    ThrowingVerifier verifier;
+    MySoupBinServer server;
+    server.set_login_verifier(&verifier);
+    MySoupBinClient rejected(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return rejected.client.connection().rejectReason == 'A'; }));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+    // the server still works
+    server.set_login_verifier(nullptr);
+    MySoupBinClient accepted(server.Address(), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return accepted.client.connection().is_logged_in(); }));
+}
+
+/***
+ * A server side connection whose constructor throws once
+ */
+class FailOnceConnection : public MyConnection
+{
+    public:
+    FailOnceConnection(boost::asio::ip::tcp::socket socket, SoupBinConnectionOwner* parent)
+            : MyConnection(std::move(socket), parent)
+    {
+        if (failNext.exchange(false))
+            throw std::runtime_error("constructor failed");
+    }
+    static inline std::atomic<bool> failNext = false;
+};
+
+TEST(SoupBinServerTests, ConnectionConstructorExceptionKeepsServerAccepting)
+{
+    FailOnceConnection::failNext = true;
+    SoupBinServer<FailOnceConnection> server(0);
+    std::string address = "127.0.0.1:" + std::to_string(server.port());
+    // the server drops this socket when the constructor throws
+    MySoupBinClient dropped(address, "test1", "password");
+    EXPECT_TRUE(
+            wait_for([&]() { return dropped.client.connection().status == SoupBinConnection::Status::DISCONNECTED; }));
+    EXPECT_FALSE(dropped.client.connection().is_logged_in());
+    // and keeps accepting
+    MySoupBinClient accepted(address, "test2", "password");
+    EXPECT_TRUE(wait_for([&]() { return accepted.client.connection().is_logged_in(); }));
 }
