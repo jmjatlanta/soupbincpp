@@ -1,18 +1,177 @@
-# A simple SoupBinTCP library in C++
+# soupbincpp
 
-I originally had this as part of the NASDAQ ITCH/OUCH library, but it is an independent piece.
+[![CI](https://github.com/jmjatlanta/soupbincpp/actions/workflows/ci.yml/badge.svg)](https://github.com/jmjatlanta/soupbincpp/actions/workflows/ci.yml)
 
-The idea is to provide the basic components needed for a SoupBinTCP server or client.
+A C++17 client and server library for **SoupBinTCP 4.0**, the session layer NASDAQ uses to carry
+ITCH and OUCH. It handles framing, login, heartbeats, sequenced delivery and replay after a
+reconnect. Your application sends and receives the message payloads.
 
-The library uses Boost ASIO for network connectivity. Heartbeats are set at 1 second, although easily changed.
+It is built on Boost.Asio. Each connection runs on its own strand, and the library is tested
+under ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer on every commit.
 
-I believe this to be fairly complete, and am using it in simulation projects. 
+It started as part of an ITCH/OUCH project and is now used in exchange simulation work.
+The protocol is defined in the
+[SoupBinTCP 4.0 specification](https://www.nasdaq.com/docs/SoupBinTCP%204.0.pdf).
 
-Try it out, and feel free to add PRs, issues, etc. Enjoy!
+## Protocol coverage
 
-See [NASDAQ protocol documentation](https://www.nasdaq.com/docs/SoupBinTCP%204.0.pdf)
+| Feature | Status |
+|---|---|
+| All packet types: debug, login accepted/rejected, sequenced and unsequenced data, heartbeats, end of session, login, logout | ✅ Supported |
+| Big-endian lengths and sequence numbers; malformed or unknown packets close the connection | ✅ Supported |
+| Login with username and password (pluggable `SoupBinLoginVerifier`) | ✅ Supported |
+| Login rejected, *not authorized* (`A`) or *session not available* (`S`) | ✅ Supported |
+| Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
+| Requested sequence number 0, or past the end, starts with the next message | ✅ Supported |
+| Logout request and end of session | ✅ Supported |
+| Heartbeats every second | ⚠️ Sent every second even when other data was sent; the spec only needs one after a second of silence |
+| Disconnect when the other side goes quiet (the spec allows 15 s) | ❌ Not yet |
+| Alpha fields padded with spaces | ⚠️ Padded with NULs on send. The server trims both from login fields |
+| Bounded message store | ❌ The server keeps every sequenced message for replay, for the life of the session |
 
-ToDo:
-- reset timer on send (code is there, just need to implement and test)
-- disconnect on lack of heartbeat (perhaps just before send?)
-- more tests
+## Requirements
+
+- A C++17 compiler (tested with GCC and Clang on Ubuntu 24.04, and Apple Clang)
+- CMake 3.25 or newer
+- Boost 1.83 or newer (headers only: Asio)
+- GoogleTest, downloaded automatically for the tests
+
+## Building
+
+The project uses CMake presets:
+
+```sh
+cmake --preset debug          # or release, tsan, asan
+cmake --build --preset debug
+ctest --preset debug
+```
+
+| Preset | What it builds |
+|---|---|
+| `debug` / `release` | The normal builds |
+| `tsan` | Debug with ThreadSanitizer |
+| `asan` | Debug with AddressSanitizer and UndefinedBehaviorSanitizer |
+
+Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `SOUPBIN_BUILD_TESTS` | ON when top level | Build the GoogleTest suite |
+| `SOUPBIN_BUILD_EXAMPLES` | ON when top level | Build `examples/quickstart.cpp` |
+| `SOUPBIN_WARNINGS_AS_ERRORS` | OFF | Turn `-Wall -Wextra -Wpedantic` warnings into errors (CI turns it on) |
+| `SOUPBIN_SANITIZER` | empty | Sanitizers to build with, e.g. `thread` or `address,undefined` |
+
+## Using it in your project
+
+Add it with `FetchContent` (or `add_subdirectory`) and link the target:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(soupbincpp
+    GIT_REPOSITORY https://github.com/jmjatlanta/soupbincpp.git
+    GIT_TAG main)
+FetchContent_MakeAvailable(soupbincpp)
+
+target_link_libraries(my_app PRIVATE soupbincpp::soupbincpp)
+```
+
+Tests and examples are not built when the library is included this way. Its warning flags
+are not passed on to your code either.
+
+## Example
+
+Derive from `SoupBinConnection` and override the `on_*` callbacks you need. The same class can
+serve both sides: `SoupBinServer` creates one for each accepted socket, and `SoupBinClient`
+owns one that connects out. This is a shortened version of
+[`examples/quickstart.cpp`](examples/quickstart.cpp), which CI builds and runs:
+
+```cpp
+#include "soup_bin_client.h"
+#include "soup_bin_server.h"
+#include <iostream>
+
+class Subscriber : public SoupBinConnection
+{
+    public:
+    Subscriber(const std::string& url, const std::string& user, const std::string& password)
+            : SoupBinConnection(url, user, password)
+    {}
+    Subscriber(boost::asio::ip::tcp::socket socket, SoupBinConnectionOwner* owner)
+            : SoupBinConnection(std::move(socket), owner)
+    {}
+
+    protected:
+    void on_login_accepted(const soupbintcp::login_accepted& msg) override
+    {
+        SoupBinConnection::on_login_accepted(msg);
+        // the server says which sequence number comes next; count from there
+        nextSeq = msg.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
+    }
+    void on_sequenced_data(const soupbintcp::sequenced_data& msg) override
+    {
+        auto payload = msg.get_message();
+        std::cout << "#" << get_next_seq() << ": " << std::string(payload.begin(), payload.end()) << '\n';
+    }
+};
+
+int main()
+{
+    SoupBinServer<Subscriber> server(0, "DEMO"); // port 0: the OS picks one
+    SoupBinClient<Subscriber> client("127.0.0.1:" + std::to_string(server.port()), "user", "secret");
+
+    // ... once the client has logged in:
+    std::string text = "hello";
+    server.send_sequenced(std::vector<unsigned char>(text.begin(), text.end()));
+}
+```
+
+Things to know:
+
+- **Login:** without a verifier the server accepts every login. Call
+  `server.set_login_verifier(&verifier)` with your own `SoupBinLoginVerifier` to check credentials.
+- **Reconnecting:** pass the session id and the next sequence number you expect to the client
+  constructor. The server replays everything from there, then carries on with live messages.
+- **Sequence numbers:** the base class does not track the session or sequence number from Login
+  Accepted. Override `on_login_accepted` as above if your client needs them.
+- **Ending a session:** `client.connection().logout()` from the client, or
+  `server.end_session()` to send End of Session to every logged-in client.
+
+## Design
+
+**Threading.** A server runs one I/O thread. Its own state (connections, stored messages, the next
+sequence number) is only touched on a server strand, and each connection has its own strand, so
+no locks are needed on the hot path. A client runs its own I/O thread. Public send methods can be
+called from any thread: they post work to the right strand. Each connection's heartbeat timer
+runs on a separate thread and only posts work.
+
+**Replay without gaps.** When a client logs in, the server queues the replay and subscribes the
+connection in one step on the server strand. A message sent at the same moment is ordered either
+before the replay or after the subscription, so it is never missed or sent twice. The
+`ReplayAndLiveMessagesStayInOrder` test checks this.
+
+**Lifetime.** Callbacks are virtual, so no thread may call them while the derived object is still
+being built or already partly destroyed. The objects that own connections take care of this:
+
+- `SoupBinClient` starts its connection only after it is fully constructed, and stops it in its
+  destructor.
+- `SoupBinServer` stops its I/O thread before it stops its connections.
+- Server-side connections are held by `shared_ptr`, and each pending handler keeps its
+  connection alive. The server can therefore drop a closed connection right away.
+
+**Untrusted input.** Packet lengths are checked before any read. A zero length, an impossible
+length or an unknown packet type closes the connection instead of desynchronising the stream.
+Field reads past the end of a short packet return empty values instead of reading out of bounds.
+
+## Tests
+
+There are 28 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+order, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
+heartbeats, login checks, replay after a reconnect, logout, end of session, malformed input and
+shutdown while clients are connected.
+
+CI runs the suite with GCC and Clang in debug, release, TSan and ASan/UBSan builds, with warnings
+as errors. A separate job checks formatting with clang-format.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

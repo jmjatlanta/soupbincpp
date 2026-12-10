@@ -51,4 +51,4 @@ jobs:
       - name: Install clang-format
         run: pipx install clang-format==23.1.0
       - name: Check formatting
-        run: clang-format --dry-run -Werror src/*.h src/*.cpp test/*.cpp
+        run: clang-format --dry-run -Werror src/*.h src/*.cpp test/*.cpp examples/*.cpp
