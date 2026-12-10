@@ -20,10 +20,7 @@ class SoupBinClient
     {
         conn.start();
     }
-    ~SoupBinClient()
-    {
-        conn.stop();
-    }
+    ~SoupBinClient() { conn.stop(); }
     SoupBinClient(const SoupBinClient&) = delete;
     SoupBinClient& operator=(const SoupBinClient&) = delete;
 

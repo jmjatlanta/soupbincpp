@@ -3,15 +3,15 @@
 
 SoupBinConnection::SoupBinConnection(boost::asio::ip::tcp::socket inSkt, SoupBinConnectionOwner* parent)
         : localIsServer(true), skt(std::move(inSkt)), strand(boost::asio::make_strand(skt.get_executor())),
-        parent(parent)
+          parent(parent)
 {
     status = Status::CONNECTED;
 }
 
 SoupBinConnection::SoupBinConnection(const std::string& url, const std::string& user, const std::string& pw,
-        const std::string& sessionId, uint64_t nextSequenceNo) 
+        const std::string& sessionId, uint64_t nextSequenceNo)
         : username(user), password(pw), localIsServer(false), nextSeq(nextSequenceNo), skt(io_context),
-        strand(boost::asio::make_strand(skt.get_executor())), host(url), port("80"), sessionId(sessionId)
+          strand(boost::asio::make_strand(skt.get_executor())), host(url), port("80"), sessionId(sessionId)
 {
     size_t pos = url.find(":");
     if (pos != std::string::npos)
@@ -41,8 +41,8 @@ void SoupBinConnection::start()
         auto endpoints = resolver.resolve(host, port);
         boost::asio::post(strand, [this, self = keep_alive(), endpoints]() { do_connect(endpoints); });
         readerThread = std::thread([this]() { io_context.run(); });
-    } 
-    catch(const std::exception& e)
+    }
+    catch (const std::exception& e)
     {
         status = Status::DISCONNECTED;
     }
@@ -156,8 +156,9 @@ void SoupBinConnection::logout()
 
 void SoupBinConnection::do_connect(const boost::asio::ip::tcp::resolver::results_type& endpoints)
 {
-    boost::asio::async_connect(skt, endpoints, boost::asio::bind_executor(strand,
-            [this, self = keep_alive()](boost::system::error_code ec, boost::asio::ip::tcp::endpoint) {
+    boost::asio::async_connect(skt, endpoints,
+            boost::asio::bind_executor(
+                    strand, [this, self = keep_alive()](boost::system::error_code ec, boost::asio::ip::tcp::endpoint) {
         if (!ec)
         {
             status = Status::CONNECTED;
@@ -180,81 +181,80 @@ void SoupBinConnection::do_connect(const boost::asio::ip::tcp::resolver::results
 void SoupBinConnection::do_read_header()
 {
     // read from network, placing first 3 bytes into buffer
-    boost::asio::async_read(skt, boost::asio::buffer(currentIncoming.data(), 3), boost::asio::bind_executor(strand,
-            [this, self = keep_alive()](boost::system::error_code ec, std::size_t) {
-                if (!ec)
-                {
-                    // an unknown packet type or impossible length means the stream
-                    // can no longer be trusted, so drop the connection
-                    if (currentIncoming.decode_header() && currentIncoming.has_valid_length())
-                    {
-                        do_read_body();
-                    }
-                    else
-                    {
-                        close_socket();
-                    }
-                }
-                else
-                {
-                    close_socket();
-                }
-            }));
+    boost::asio::async_read(skt, boost::asio::buffer(currentIncoming.data(), 3),
+            boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec, std::size_t) {
+        if (!ec)
+        {
+            // an unknown packet type or impossible length means the stream
+            // can no longer be trusted, so drop the connection
+            if (currentIncoming.decode_header() && currentIncoming.has_valid_length())
+            {
+                do_read_body();
+            }
+            else
+            {
+                close_socket();
+            }
+        }
+        else
+        {
+            close_socket();
+        }
+    }));
 }
 
 void SoupBinConnection::do_read_body()
 {
     boost::asio::async_read(skt, boost::asio::buffer(currentIncoming.body(), currentIncoming.body_length()),
-            boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec, std::size_t) 
-            {
-                if (ec)
-                {
-                    close_socket();
-                    return;
-                }
-                // do_read_header already rejected unknown packet types
-                switch(currentIncoming.data()[2])
-                {
-                    // from server or client
-                    case('+'): // debug packet
-                        on_debug(soupbintcp::debug_packet(currentIncoming.data()));
-                        break;
-                    // from server
-                    case('A'): // login accepted
-                        on_login_accepted(soupbintcp::login_accepted(currentIncoming.data()));
-                        break;
-                    case('J'): // login rejected, the server will close the connection
-                        on_login_rejected(soupbintcp::login_rejected(currentIncoming.data()));
-                        close_socket();
-                        break;
-                    case('S'):
-                        on_sequenced_data(soupbintcp::sequenced_data(currentIncoming.data()));
-                        break;
-                    case('H'): // heartbeat coming from server
-                        on_server_heartbeat(soupbintcp::server_heartbeat(currentIncoming.data()));
-                        break;
-                    case('Z'): // server end of session
-                        on_end_of_session(soupbintcp::end_of_session(currentIncoming.data()));
-                        close_socket();
-                        break;
-                    // from client
-                    case('L'): // login request
-                        on_login_request(soupbintcp::login_request(currentIncoming.data()));
-                        break;
-                    case('U'):
-                        on_unsequenced_data(soupbintcp::unsequenced_data(currentIncoming.data()));
-                        break;
-                    case('R'):
-                        on_client_heartbeat(soupbintcp::client_heartbeat(currentIncoming.data()));
-                        break;
-                    case('O'): // the server ends the session by closing the connection
-                        on_logout_request(soupbintcp::logout_request(currentIncoming.data()));
-                        close_socket();
-                        break;
-                }
-                if (skt.is_open())
-                    do_read_header();
-            }));
+            boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec, std::size_t) {
+        if (ec)
+        {
+            close_socket();
+            return;
+        }
+        // do_read_header already rejected unknown packet types
+        switch (currentIncoming.data()[2])
+        {
+        // from server or client
+        case ('+'): // debug packet
+            on_debug(soupbintcp::debug_packet(currentIncoming.data()));
+            break;
+        // from server
+        case ('A'): // login accepted
+            on_login_accepted(soupbintcp::login_accepted(currentIncoming.data()));
+            break;
+        case ('J'): // login rejected, the server will close the connection
+            on_login_rejected(soupbintcp::login_rejected(currentIncoming.data()));
+            close_socket();
+            break;
+        case ('S'):
+            on_sequenced_data(soupbintcp::sequenced_data(currentIncoming.data()));
+            break;
+        case ('H'): // heartbeat coming from server
+            on_server_heartbeat(soupbintcp::server_heartbeat(currentIncoming.data()));
+            break;
+        case ('Z'): // server end of session
+            on_end_of_session(soupbintcp::end_of_session(currentIncoming.data()));
+            close_socket();
+            break;
+        // from client
+        case ('L'): // login request
+            on_login_request(soupbintcp::login_request(currentIncoming.data()));
+            break;
+        case ('U'):
+            on_unsequenced_data(soupbintcp::unsequenced_data(currentIncoming.data()));
+            break;
+        case ('R'):
+            on_client_heartbeat(soupbintcp::client_heartbeat(currentIncoming.data()));
+            break;
+        case ('O'): // the server ends the session by closing the connection
+            on_logout_request(soupbintcp::logout_request(currentIncoming.data()));
+            close_socket();
+            break;
+        }
+        if (skt.is_open())
+            do_read_header();
+    }));
 }
 
 void SoupBinConnection::send_sequenced(uint64_t seqNo, const std::vector<unsigned char>& bytes)
@@ -305,27 +305,31 @@ void SoupBinConnection::queue_write(std::vector<unsigned char> bytes)
 
 void SoupBinConnection::do_write()
 {
-    boost::asio::async_write(skt, boost::asio::buffer(write_msgs.front()), boost::asio::bind_executor(strand,
-            [this, self = keep_alive()](boost::system::error_code ec, std::size_t /* length */) {
-                if (!ec) {
-                    write_msgs.pop_front();
-                    if (!write_msgs.empty())
-                        do_write();
-                    else if (closeAfterWrite)
-                        close_socket();
-                } else {
-                    // the write has completed, so its buffer can be released
-                    write_msgs.clear();
-                    close_socket();
-                }
-            }));
+    boost::asio::async_write(skt, boost::asio::buffer(write_msgs.front()),
+            boost::asio::bind_executor(
+                    strand, [this, self = keep_alive()](boost::system::error_code ec, std::size_t /* length */) {
+        if (!ec)
+        {
+            write_msgs.pop_front();
+            if (!write_msgs.empty())
+                do_write();
+            else if (closeAfterWrite)
+                close_socket();
+        }
+        else
+        {
+            // the write has completed, so its buffer can be released
+            write_msgs.clear();
+            close_socket();
+        }
+    }));
 }
 
-uint64_t SoupBinConnection::get_next_seq(bool increment) 
-{ 
-    if(!increment)
+uint64_t SoupBinConnection::get_next_seq(bool increment)
+{
+    if (!increment)
         return nextSeq;
-    return nextSeq++; 
+    return nextSeq++;
 }
 
 void SoupBinConnection::OnTimer(uint64_t)

@@ -1,7 +1,7 @@
 #include "soup_bin_timer.h"
 #include <chrono>
 
-Timer::Timer(TimerListener* listener, uint64_t msBeforeFire, uint64_t currentTimeMs) 
+Timer::Timer(TimerListener* listener, uint64_t msBeforeFire, uint64_t currentTimeMs)
         : lastTimeMs(currentTimeMs), msBeforeFire(msBeforeFire), listener(listener)
 {
     timerThread = std::thread(&Timer::run, this);
@@ -26,7 +26,7 @@ void Timer::stop()
 void Timer::run()
 {
     // run continually, firing approx every msBeforeFire
-    while(true)
+    while (true)
     {
         wait_until(lastTimeMs + msBeforeFire);
         {
@@ -72,7 +72,8 @@ void Timer::reset()
 /***
  * @returns the current time in ms
  */
-uint64_t Timer::get_time() 
+uint64_t Timer::get_time()
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
 }

@@ -1,9 +1,3 @@
-cmake_minimum_required(VERSION 3.25 )
-cmake_policy(VERSION 3.25)
-set(CMAKE_CXX_STANDARD 17)
-
-project ( soupbin_tests )
-
 include(FetchContent)
 FetchContent_Declare(
     googletest
@@ -12,27 +6,19 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP ON
 )
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
-enable_testing()
-
-find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS headers)
-
-add_executable( soupbin_tests
+add_executable(soupbin_tests
     soupbin_server_tests.cpp
     soupbin_tests.cpp
-    ../src/soup_bin_timer.cpp
-    ../src/soup_bin_connection.cpp
 )
 
-target_include_directories(soupbin_tests PRIVATE 
-    ../src
-)
-
-target_link_libraries(soupbin_tests 
-    GTest::gtest
-    GTest::gtest_main
-    Boost::headers
+target_link_libraries(soupbin_tests
+    PRIVATE
+        soupbincpp::soupbincpp
+        soupbin_warnings
+        GTest::gtest_main
 )
 
 include(GoogleTest)

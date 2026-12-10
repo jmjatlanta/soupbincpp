@@ -37,14 +37,14 @@ class Timer
     static uint64_t get_time(); // get current time in ms
 
     private:
-    void run(); // the body of the timer thread
+    void run();                              // the body of the timer thread
     void wait_until(uint64_t specifiedTime); // blocks until a specified time or stop()
 
     std::atomic<uint64_t> lastTimeMs; // the last time we were reset
-    const uint64_t msBeforeFire; // how long each wait time should be
-    TimerListener* listener; // the callback
-    bool shuttingDown = false; // guarded by cv_mutex
-    std::mutex cv_mutex; // a mutex so we can control the condition variable
-    std::condition_variable cv; // speeds shutdown
-    std::thread timerThread; // waits and fires the callback, declared last so it starts after the rest
+    const uint64_t msBeforeFire;      // how long each wait time should be
+    TimerListener* listener;          // the callback
+    bool shuttingDown = false;        // guarded by cv_mutex
+    std::mutex cv_mutex;              // a mutex so we can control the condition variable
+    std::condition_variable cv;       // speeds shutdown
+    std::thread timerThread;          // waits and fires the callback, declared last so it starts after the rest
 };

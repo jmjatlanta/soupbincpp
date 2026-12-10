@@ -1,16 +1,22 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
-#include <cstring> // memcpy
-#include <string>
-#include <vector>
-#include <stdexcept>
-#include <sstream>
+#include <cstdlib> // strtoll
+#include <cstring> // memset
 #include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <vector>
 
-namespace soupbintcp {
+namespace soupbintcp
+{
 
-struct message_record {
-    enum class field_type {
+struct message_record
+{
+    enum class field_type
+    {
         ALPHA = 0,
         INTEGER = 1,
         NUMERIC = 2, // a number, but written in ASCII
@@ -20,133 +26,137 @@ struct message_record {
     field_type type;
 };
 
-template <typename E>
-constexpr typename std::underlying_type<E>::type to_underlying(E e) noexcept {
+template<typename E>
+constexpr typename std::underlying_type<E>::type to_underlying(E e) noexcept
+{
     return static_cast<typename std::underlying_type<E>::type>(e);
 }
 
+/***
+ * A SoupBinTCP packet: 2 bytes of big-endian length, 1 byte of type, then the fields.
+ * Fields outside the packet (for instance in a short packet from the network) read as
+ * 0 or "", and writing outside the packet throws std::out_of_range.
+ * @tparam SIZE the length of the fixed part of the packet, including the 3 byte header
+ */
 template<unsigned int SIZE>
-struct message {
+struct message
+{
+    static_assert(SIZE >= 3, "a packet has at least a length and a type");
     const char message_type = ' ';
-    message(char message_type) : message_type(message_type)
+
+    explicit message(char message_type) : message_type(message_type), record(SIZE, 0)
     {
-        // we don't have the size yet, so allocate SIZE
-        record = (unsigned char*)malloc(SIZE);
-        if (record == nullptr)
-            throw std::invalid_argument("Size too big");
-        allocated_space = SIZE;
-        // set the size to SIZE
         write_length();
-        // set the message type
         record[2] = message_type;
-        if (SIZE-3 > 0)
-            ::memset( &record[3], 0, SIZE-3 );
     }
-    message(const unsigned char* in) : message_type(in[2])
+    /***
+     * Copy a packet from the network
+     * @param in the packet, which must hold at least as many bytes as its length field says
+     */
+    explicit message(const unsigned char* in) : message_type((char)in[2])
     {
-        // calculate the size
         size_t sz = ((size_t)in[0] << 8) | in[1];
-        allocated_space = sz + 2;
-        record = (unsigned char*)malloc(allocated_space);
-        memcpy(record, in, allocated_space);
+        record.assign(in, in + sz + 2);
     }
-    ~message() {
-        free(record);
-    }
-    const uint8_t get_raw_byte(uint8_t pos) const { return record[pos]; }
-    void set_raw_byte(uint8_t pos, uint8_t in) { record[pos] = in; }
-    int64_t get_int(const message_record& mr) const {
+
+    uint8_t get_raw_byte(size_t pos) const { return pos < record.size() ? record[pos] : 0; }
+    void set_raw_byte(size_t pos, uint8_t in) { record.at(pos) = in; }
+
+    int64_t get_int(const message_record& mr) const
+    {
         if (mr.type == message_record::field_type::NUMERIC)
         {
             // get just the portion we want
             std::string val = get_string(mr);
             return strtoll(val.c_str(), nullptr, 10);
         }
-        else
-        {
-            // binary integers are big-endian on the wire
-            if (mr.length == 0 || mr.length > sizeof(uint64_t))
-                return 0;
-            uint64_t val = 0;
-            for(uint8_t i = 0; i < mr.length; ++i)
-                val = (val << 8) | record[mr.offset + i];
-            return (int64_t)val;
-        }
-        return 0;
+        // binary integers are big-endian on the wire
+        if (mr.length == 0 || mr.length > sizeof(uint64_t) || !fits(mr))
+            return 0;
+        uint64_t val = 0;
+        for (uint8_t i = 0; i < mr.length; ++i)
+            val = (val << 8) | record[mr.offset + i];
+        return (int64_t)val;
     }
     void set_int(const message_record& mr, int64_t in)
     {
+        check_fits(mr);
         if (mr.type == message_record::field_type::NUMERIC)
         {
             // turn the value into a right-justified string
             std::stringstream ss;
             ss << std::right << std::setw(mr.length) << std::to_string(in);
-            memcpy((char*)&record[mr.offset], ss.str().c_str(), mr.length);
+            std::string str = ss.str();
+            std::copy_n(str.begin(), std::min<size_t>(str.size(), mr.length), record.begin() + mr.offset);
+            return;
         }
-        else
-        {
-            // binary integers are big-endian on the wire
-            if (mr.length == 0 || mr.length > sizeof(uint64_t))
-                return;
-            uint64_t val = (uint64_t)in;
-            for(uint8_t i = 0; i < mr.length; ++i)
-                record[mr.offset + mr.length - 1 - i] = (unsigned char)(val >> (8 * i));
-        }
+        // binary integers are big-endian on the wire
+        if (mr.length == 0 || mr.length > sizeof(uint64_t))
+            return;
+        uint64_t val = (uint64_t)in;
+        for (uint8_t i = 0; i < mr.length; ++i)
+            record[mr.offset + mr.length - 1 - i] = (unsigned char)(val >> (8 * i));
     }
+    /***
+     * Copy text into a field. Text longer than the field is cut off, shorter text is padded with NULs.
+     */
     void set_string(const message_record& mr, const std::string& in)
     {
-        strncpy((char*)&record[mr.offset], in.c_str(), mr.length);
+        check_fits(mr);
+        size_t len = std::min<size_t>(in.size(), mr.length);
+        auto field = record.begin() + mr.offset;
+        std::copy_n(in.begin(), len, field);
+        std::fill(field + len, field + mr.length, 0);
     }
-    const std::string get_string(const message_record& mr) const
+    /***
+     * @returns the text of a field, up to the first NUL
+     */
+    std::string get_string(const message_record& mr) const
     {
-        // get the section of the record we want
-        char buf[mr.length+1];
-        memset(buf, 0, mr.length+1);
-        strncpy(buf, (const char*)&record[mr.offset], mr.length);
-        return buf;
+        if (!fits(mr))
+            return "";
+        auto field = record.begin() + mr.offset;
+        auto end = std::find(field, field + mr.length, 0);
+        return std::string(field, end);
     }
-    void set_message(const std::vector<unsigned char> data)
+    /***
+     * Replace the variable length data that follows the fixed fields
+     * @param data the payload, the whole packet must fit a 16 bit length
+     */
+    void set_message(const std::vector<unsigned char>& data)
     {
-        // do we need to allocate space?
-        size_t needed_space = SIZE + data.size();
-        if (allocated_space <= needed_space) {
-            record = (unsigned char*)realloc(record, needed_space);
-            allocated_space = needed_space;
-            write_length();
-        }
-        if (record != nullptr)
-        {
-            // copy in the vector
-            std::copy(data.begin(), data.end(), &record[SIZE]);
-        }
+        if (SIZE - 2 + data.size() > 0xFFFF)
+            throw std::length_error("SoupBinTCP packet too long");
+        record.resize(SIZE);
+        record.insert(record.end(), data.begin(), data.end());
+        write_length();
     }
     std::vector<unsigned char> get_message() const
     {
-        size_t sz = allocated_space - SIZE;
-        std::vector<unsigned char> vec(sz);
-        vec.assign(&record[SIZE], &record[SIZE] + sz);
-        return vec;
+        if (record.size() <= SIZE)
+            return {};
+        return std::vector<unsigned char>(record.begin() + SIZE, record.end());
     }
-    std::vector<unsigned char> get_record_as_vec() const
-    {
-        std::vector<unsigned char> vec(allocated_space);
-        vec.assign(&record[0], &record[0] + allocated_space);
-        return vec;
-    }
+    std::vector<unsigned char> get_record_as_vec() const { return record; }
+    const unsigned char* get_record() const { return record.data(); }
 
-    const unsigned char* get_record() const { return record; }
     protected:
+    bool fits(const message_record& mr) const { return (size_t)mr.offset + mr.length <= record.size(); }
+    void check_fits(const message_record& mr) const
+    {
+        if (!fits(mr))
+            throw std::out_of_range("field is outside the SoupBinTCP packet");
+    }
     /***
      * Write the packet length (everything after the 2 length bytes) big-endian into the record
      */
     void write_length()
     {
-        size_t len = allocated_space - 2;
+        size_t len = record.size() - 2;
         record[0] = (unsigned char)(len >> 8);
         record[1] = (unsigned char)len;
     }
-    unsigned char *record = nullptr;
-    size_t allocated_space = 0;
+    std::vector<unsigned char> record;
 };
 
 /***
@@ -157,19 +167,19 @@ struct incoming_message
     incoming_message() { clean(); }
     bool decode_header()
     {
-        switch(buffer[2])
+        switch (buffer[2])
         {
-            case('+'):
-            case('A'):
-            case('J'):
-            case('S'): // sequenced_data
-            case('H'):
-            case('Z'):
-            case('L'):
-            case('U'): // unsequenced
-            case('R'):
-            case('O'):
-                return true;
+        case ('+'):
+        case ('A'):
+        case ('J'):
+        case ('S'): // sequenced_data
+        case ('H'):
+        case ('Z'):
+        case ('L'):
+        case ('U'): // unsequenced
+        case ('R'):
+        case ('O'):
+            return true;
         }
         return false;
     }
@@ -203,7 +213,7 @@ struct debug_packet : public message<DEBUG_PACKET_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     debug_packet() : message('+') {}
     debug_packet(const unsigned char* in) : message(in) {}
 };
@@ -219,7 +229,7 @@ struct login_accepted : public message<LOGIN_ACCEPTED_LEN>
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
     static constexpr message_record SESSION{3, 10, message_record::field_type::ALPHA};
     static constexpr message_record SEQUENCE_NUMBER{13, 20, message_record::field_type::NUMERIC};
-    
+
     login_accepted() : message('A') {}
     login_accepted(const unsigned char* in) : message(in) {}
 };
@@ -231,7 +241,7 @@ struct login_rejected : public message<LOGIN_REJECTED_LEN>
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
     // A (authorization) or S (session not available)
     static constexpr message_record REJECT_REASON_CODE{3, 1, message_record::field_type::ALPHA};
-    
+
     login_rejected() : message('J') {}
     login_rejected(const unsigned char* in) : message(in) {}
 };
@@ -241,7 +251,7 @@ struct sequenced_data : public message<SEQUENCED_DATA_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     sequenced_data() : message('S') {}
     sequenced_data(const unsigned char* in) : message(in) {}
 };
@@ -251,7 +261,7 @@ struct server_heartbeat : public message<SERVER_HEARTBEAT_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     server_heartbeat() : message('H') {}
     server_heartbeat(const unsigned char* in) : message(in) {}
 };
@@ -261,7 +271,7 @@ struct end_of_session : public message<END_OF_SESSION_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     end_of_session() : message('Z') {}
     end_of_session(const unsigned char* in) : message(in) {}
 };
@@ -279,7 +289,7 @@ struct login_request : public message<LOGIN_REQUEST_LEN>
     static constexpr message_record PASSWORD{9, 10, message_record::field_type::ALPHA};
     static constexpr message_record REQUESTED_SESSION{19, 10, message_record::field_type::ALPHA};
     static constexpr message_record REQUESTED_SEQUENCE_NUMBER{29, 20, message_record::field_type::NUMERIC};
-    
+
     login_request() : message('L') {}
     login_request(const unsigned char* in) : message(in) {}
 };
@@ -289,7 +299,7 @@ struct unsequenced_data : public message<UNSEQUENCED_DATA_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     unsequenced_data() : message('U') {}
     unsequenced_data(const unsigned char* in) : message(in) {}
 };
@@ -299,7 +309,7 @@ struct client_heartbeat : public message<CLIENT_HEARTBEAT_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     client_heartbeat() : message('R') {}
     client_heartbeat(const unsigned char* in) : message(in) {}
 };
@@ -309,10 +319,9 @@ struct logout_request : public message<LOGOUT_REQUEST_LEN>
 {
     static constexpr message_record PACKET_LENGTH{0, 2, message_record::field_type::INTEGER};
     static constexpr message_record PACKET_TYPE{2, 1, message_record::field_type::ALPHA};
-    
+
     logout_request() : message('O') {}
     logout_request(const unsigned char* in) : message(in) {}
 };
 
 } // end namespace soupbintcp
-

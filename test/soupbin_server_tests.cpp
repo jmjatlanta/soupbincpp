@@ -12,7 +12,7 @@ template<typename PRED>
 static bool wait_for(PRED pred, std::chrono::milliseconds timeout = std::chrono::milliseconds(3000))
 {
     auto deadline = std::chrono::steady_clock::now() + timeout;
-    while(!pred())
+    while (!pred())
     {
         if (std::chrono::steady_clock::now() > deadline)
             return false;
@@ -26,19 +26,16 @@ static bool wait_for(PRED pred, std::chrono::milliseconds timeout = std::chrono:
 class MyConnection : public SoupBinConnection
 {
     public:
-    MyConnection(boost::asio::ip::tcp::socket socket, MessageRepeater* parent) : SoupBinConnection(std::move(socket), parent) {}
-    MyConnection(const std::string& url, const std::string& username, const std::string& password, 
-            const std::string& sessionId, uint64_t seqNum) 
-            : SoupBinConnection(url, username, password, sessionId, seqNum) {}
+    MyConnection(boost::asio::ip::tcp::socket socket, MessageRepeater* parent)
+            : SoupBinConnection(std::move(socket), parent)
+    {}
+    MyConnection(const std::string& url, const std::string& username, const std::string& password,
+            const std::string& sessionId, uint64_t seqNum)
+            : SoupBinConnection(url, username, password, sessionId, seqNum)
+    {}
     // the on_* callbacks run on the io thread, the getters on the test thread
-    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) override
-    {
-        numClientHeartbeats++;
-    }
-    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) override
-    {
-        numServerHeartbeats++;
-    }
+    virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) override { numClientHeartbeats++; }
+    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) override { numServerHeartbeats++; }
     virtual void on_login_accepted(const soupbintcp::login_accepted& in) override
     {
         nextSeq = in.get_int(soupbintcp::login_accepted::SEQUENCE_NUMBER);
@@ -48,10 +45,7 @@ class MyConnection : public SoupBinConnection
     {
         rejectReason = (char)in.get_raw_byte(soupbintcp::login_rejected::REJECT_REASON_CODE.offset);
     }
-    void on_end_of_session(const soupbintcp::end_of_session&) override
-    {
-        endOfSession = true;
-    }
+    void on_end_of_session(const soupbintcp::end_of_session&) override { endOfSession = true; }
     void on_sequenced_data(const soupbintcp::sequenced_data& in) override
     {
         uint64_t seq = get_next_seq();
@@ -67,6 +61,7 @@ class MyConnection : public SoupBinConnection
     std::atomic<uint32_t> numServerHeartbeats = 0;
     std::atomic<char> rejectReason = 0;
     std::atomic<bool> endOfSession = false;
+
     private:
     std::mutex receivedMutex;
     std::unordered_map<uint64_t, std::vector<unsigned char>> received;
@@ -76,14 +71,12 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
 {
     public:
     // port 0 lets the OS pick a free port, see port()
-    MySoupBinServer(uint32_t port = 0, const std::string& session = "ABC") : SoupBinServer(port, session)
-    {
-    }
+    MySoupBinServer(uint32_t port = 0, const std::string& session = "ABC") : SoupBinServer(port, session) {}
     uint32_t GetNumClientHeartbeats()
     {
         return with_connections([](const auto& conns) {
             uint32_t total = 0;
-            for(auto& c : conns)
+            for (auto& c : conns)
                 total += c->numClientHeartbeats;
             return total;
         });
@@ -92,7 +85,7 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
     {
         return with_connections([](const auto& conns) {
             uint32_t total = 0;
-            for(auto& c : conns)
+            for (auto& c : conns)
                 total += c->numServerHeartbeats;
             return total;
         });
@@ -102,44 +95,32 @@ class MySoupBinServer : public SoupBinServer<MyConnection>
 class MySoupBinClient
 {
     public:
-    MySoupBinClient(const std::string& url, const std::string& user, const std::string& pw, const std::string& sessionId = "", uint64_t nextSeqNum = 0)
+    MySoupBinClient(const std::string& url, const std::string& user, const std::string& pw,
+            const std::string& sessionId = "", uint64_t nextSeqNum = 0)
             : client(url, user, pw, sessionId, nextSeqNum)
-    {
-    }
-    uint32_t GetNumClientHeartbeats()
-    {
-        return client.connection().numClientHeartbeats;
-    }
-    uint32_t GetNumServerHeartbeats()
-    {
-        return client.connection().numServerHeartbeats;
-    }
+    {}
+    uint32_t GetNumClientHeartbeats() { return client.connection().numClientHeartbeats; }
+    uint32_t GetNumServerHeartbeats() { return client.connection().numServerHeartbeats; }
     uint64_t GetCurrentSequenceNo() { return client.connection().get_next_seq(false); }
     std::string GetSessionId() { return client.connection().get_session_id(); }
-    std::string GetMessage(uint64_t msgNo) 
-    { 
+    std::string GetMessage(uint64_t msgNo)
+    {
         auto msgs = client.connection().GetReceived();
         std::vector<unsigned char> vec = msgs[msgNo];
-        return std::string(vec.begin(), vec.end()); 
-    } 
-    std::unordered_map<uint64_t, std::vector<unsigned char> > GetMessages() { return client.connection().GetReceived(); }
+        return std::string(vec.begin(), vec.end());
+    }
+    std::unordered_map<uint64_t, std::vector<unsigned char>> GetMessages() { return client.connection().GetReceived(); }
     SoupBinClient<MyConnection> client;
 };
-
 
 TEST(SoupBinServerTests, timer)
 {
     class MyClass : public TimerListener
     {
         public:
-        MyClass() : timer(this, 1000, Timer::get_time())
-        {
-        }
+        MyClass() : timer(this, 1000, Timer::get_time()) {}
 
-        virtual void OnTimer(uint64_t msSince)
-        {
-            numFires++;
-        }
+        virtual void OnTimer(uint64_t) override { numFires++; }
         std::atomic<uint16_t> numFires = 0;
         Timer timer;
     };
@@ -189,7 +170,7 @@ TEST(SoupBinServerTests, ServerReconnect)
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
     // send sequenced packets to the client
-    for(int i = 0; i < 3; ++i)
+    for (int i = 0; i < 3; ++i)
     {
         std::string msg = "Hello" + std::to_string(i);
         server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
@@ -223,17 +204,17 @@ TEST(SoupBinServerTests, ReplayAndLiveMessagesStayInOrder)
         server.send_sequenced(std::vector<unsigned char>(msg.begin(), msg.end()));
     };
     // messages sent before the client exists must be replayed
-    for(int i = 1; i <= 50; ++i)
+    for (int i = 1; i <= 50; ++i)
         send(i);
     // log in asking for everything while the server keeps sending
     MySoupBinClient client(server.Address(), "test1", "password", "", 1);
-    for(int i = 51; i <= 100; ++i)
+    for (int i = 51; i <= 100; ++i)
         send(i);
-    for(int tries = 0; tries < 100 && client.GetMessages().size() < 100; ++tries)
+    for (int tries = 0; tries < 100 && client.GetMessages().size() < 100; ++tries)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     // every message exactly once, in sequence order
     ASSERT_EQ(client.GetMessages().size(), 100u);
-    for(int i = 1; i <= 100; ++i)
+    for (int i = 1; i <= 100; ++i)
         EXPECT_EQ(client.GetMessage(i), "Msg" + std::to_string(i));
 }
 
@@ -245,7 +226,10 @@ TEST(SoupBinServerTests, ServerShutsDownWithClientConnected)
     // destroy the server on another thread so a hang fails the test instead of blocking it
     std::promise<void> done;
     auto finished = done.get_future();
-    std::thread destroyer([&server, &done]() { server.reset(); done.set_value(); });
+    std::thread destroyer([&server, &done]() {
+        server.reset();
+        done.set_value();
+    });
     if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
     {
         destroyer.detach();
@@ -295,7 +279,6 @@ TEST(SoupBinServerTests, UnknownPacketTypeDisconnects)
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_TRUE(server_disconnects_after(server.port(), {0, 1, 'Q'}));
 }
-
 
 class PasswordVerifier : public SoupBinLoginVerifier
 {

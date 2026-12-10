@@ -21,7 +21,7 @@ struct LoginDetails
 {
     std::string username;
     std::string password;
-    std::string requestedSession; // empty means the current session
+    std::string requestedSession;         // empty means the current session
     uint64_t requestedSequenceNumber = 0; // 0 means start with the next message generated
 };
 
@@ -65,7 +65,7 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     {
         CONNECTING,
         CONNECTED,
-        DISCONNECTED  
+        DISCONNECTED
     };
 
     /***
@@ -89,7 +89,7 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     virtual ~SoupBinConnection();
     SoupBinConnection(const SoupBinConnection&) = delete;
     SoupBinConnection& operator=(const SoupBinConnection&) = delete;
-    
+
     /****
      * @brief begin connecting (client) or reading (server), and start the heartbeat timer.
      * Call once, after the object is fully constructed.
@@ -189,7 +189,7 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     // by default passes the request to the owner (the server) to accept or reject
     virtual void on_login_request(const soupbintcp::login_request& in);
     virtual void on_logout_request(const soupbintcp::logout_request&) {}
-    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) {} 
+    virtual void on_server_heartbeat(const soupbintcp::server_heartbeat&) {}
     virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) {}
     virtual void on_end_of_session(const soupbintcp::end_of_session&) {}
     void set_session_id(const std::string& id);
@@ -214,14 +214,14 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     const std::string password;
     const bool localIsServer = false;
     std::atomic<uint64_t> nextSeq = 0;
-    std::unordered_map<uint64_t, std::vector<unsigned char> > messages; // only touched on the strand
-    boost::asio::io_context io_context; // only used by clients, servers share theirs
+    std::unordered_map<uint64_t, std::vector<unsigned char>> messages; // only touched on the strand
+    boost::asio::io_context io_context;                                // only used by clients, servers share theirs
     boost::asio::ip::tcp::socket skt;
     boost::asio::strand<boost::asio::any_io_executor> strand;
     std::thread readerThread;
-    std::deque<std::vector<unsigned char> > write_msgs; // only touched on the strand
-    bool closeAfterWrite = false; // only touched on the strand
-    soupbintcp::incoming_message currentIncoming; // only touched on the strand
+    std::deque<std::vector<unsigned char>> write_msgs; // only touched on the strand
+    bool closeAfterWrite = false;                      // only touched on the strand
+    soupbintcp::incoming_message currentIncoming;      // only touched on the strand
     SoupBinConnectionOwner* parent = nullptr;
 
     private:
