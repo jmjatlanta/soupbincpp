@@ -15,6 +15,10 @@ if(SOUPBIN_SANITIZER)
     # applied to everything, so that tests and dependencies are instrumented too
     add_compile_options(-fsanitize=${SOUPBIN_SANITIZER} -fno-omit-frame-pointer -g)
     add_link_options(-fsanitize=${SOUPBIN_SANITIZER})
+    # gcc warns that tsan can't model the atomic_thread_fence inside Boost.Asio's std_fenced_block
+    if(SOUPBIN_SANITIZER MATCHES "thread" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options(-Wno-tsan)
+    endif()
 endif()
 
 find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS headers)
