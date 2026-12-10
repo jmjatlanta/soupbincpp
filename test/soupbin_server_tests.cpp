@@ -194,18 +194,19 @@ TEST(SoupBinServerTests, ServerShutsDownWithClientConnected)
 {
     auto server = std::make_unique<MySoupBinServer>();
     MySoupBinClient client(server->Address(), "test1", "password");
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    // destroy the server on another thread so a hang fails the test instead of blocking it
+    ASSERT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    // Destroy the server on another thread so a hang fails the test instead of blocking it.
+    // The thread owns the server and the promise, so if it hangs and is detached,
+    // nothing it uses goes out of scope when this test returns.
     std::promise<void> done;
     auto finished = done.get_future();
-    std::thread destroyer([&server, &done]() {
+    std::thread destroyer([server = std::move(server), done = std::move(done)]() mutable {
         server.reset();
         done.set_value();
     });
     if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
     {
         destroyer.detach();
-        server.release(); // deliberately leaked: it is stuck in its destructor
         FAIL() << "server destructor hung with a client connected";
     }
     destroyer.join();
