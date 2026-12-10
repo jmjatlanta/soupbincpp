@@ -6,6 +6,7 @@ project(soupbincpp
     LANGUAGES CXX)
 
 option(SOUPBIN_BUILD_TESTS "Build the unit tests" ${PROJECT_IS_TOP_LEVEL})
+option(SOUPBIN_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
 option(SOUPBIN_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 # e.g. -DSOUPBIN_SANITIZER=thread or -DSOUPBIN_SANITIZER=address,undefined
 set(SOUPBIN_SANITIZER "" CACHE STRING "Comma separated list of sanitizers to build with")
@@ -49,4 +50,13 @@ target_link_libraries(soupbincpp
 if(SOUPBIN_BUILD_TESTS)
     enable_testing()
     add_subdirectory(test)
+endif()
+
+if(SOUPBIN_BUILD_EXAMPLES)
+    add_executable(soupbin_quickstart examples/quickstart.cpp)
+    target_link_libraries(soupbin_quickstart PRIVATE soupbincpp::soupbincpp soupbin_warnings)
+    if(SOUPBIN_BUILD_TESTS)
+        add_test(NAME quickstart COMMAND soupbin_quickstart)
+        set_tests_properties(quickstart PROPERTIES TIMEOUT 10)
+    endif()
 endif()
