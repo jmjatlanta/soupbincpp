@@ -1,5 +1,6 @@
 #include "soup_bin_connection.h"
 #include "soupbintcp.h"
+#include <algorithm>
 
 SoupBinConnection::SoupBinConnection(boost::asio::ip::tcp::socket inSkt, SoupBinConnectionOwner* parent)
         : localIsServer(true), skt(std::move(inSkt)), strand(boost::asio::make_strand(skt.get_executor())),
@@ -29,10 +30,14 @@ SoupBinConnection::~SoupBinConnection()
 
 void SoupBinConnection::start()
 {
-    heartbeatTimer.emplace(this, 1000, Timer::get_time());
     if (localIsServer)
     {
-        boost::asio::post(strand, [this, self = keep_alive()]() { do_read_header(); });
+        boost::asio::post(strand, [this, self = keep_alive()]() {
+            // the client is already connected, so the idle clock starts now
+            lastSent = lastReceived = std::chrono::steady_clock::now();
+            schedule_heartbeat();
+            do_read_header();
+        });
         return;
     }
     try
@@ -50,13 +55,21 @@ void SoupBinConnection::start()
 
 void SoupBinConnection::stop_heartbeat()
 {
-    heartbeatTimer.reset();
+    boost::asio::post(strand, [this, self = keep_alive()]() {
+        heartbeatsStopped = true;
+        heartbeatTimer.cancel();
+    });
+}
+
+void SoupBinConnection::set_heartbeat_timing(
+        std::chrono::milliseconds newHeartbeatInterval, std::chrono::milliseconds newIdleTimeout)
+{
+    heartbeatInterval = newHeartbeatInterval;
+    idleTimeout = newIdleTimeout;
 }
 
 void SoupBinConnection::stop()
 {
-    // no more heartbeats, so nothing new is posted from the timer thread
-    stop_heartbeat();
     if (readerThread.joinable())
     {
         // a client owns its io thread: stop it before touching the socket
@@ -75,6 +88,7 @@ void SoupBinConnection::close()
 void SoupBinConnection::close_socket()
 {
     status = Status::DISCONNECTED;
+    heartbeatTimer.cancel();
     boost::system::error_code ignored;
     if (skt.is_open())
         skt.close(ignored);
@@ -162,6 +176,7 @@ void SoupBinConnection::do_connect(const boost::asio::ip::tcp::resolver::results
         if (!ec)
         {
             status = Status::CONNECTED;
+            lastSent = lastReceived = std::chrono::steady_clock::now();
             // attempt login
             soupbintcp::login_request req;
             req.set_string(soupbintcp::login_request::USERNAME, username);
@@ -169,6 +184,7 @@ void SoupBinConnection::do_connect(const boost::asio::ip::tcp::resolver::results
             req.set_int(soupbintcp::login_request::REQUESTED_SEQUENCE_NUMBER, nextSeq);
             req.set_string(soupbintcp::login_request::REQUESTED_SESSION, get_session_id());
             queue_write(req.get_record_as_vec());
+            schedule_heartbeat();
             do_read_header();
         }
         else
@@ -185,6 +201,7 @@ void SoupBinConnection::do_read_header()
             boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec, std::size_t) {
         if (!ec)
         {
+            lastReceived = std::chrono::steady_clock::now();
             // an unknown packet type or impossible length means the stream
             // can no longer be trusted, so drop the connection
             if (currentIncoming.decode_header() && currentIncoming.has_valid_length())
@@ -299,6 +316,8 @@ void SoupBinConnection::queue_write(std::vector<unsigned char> bytes)
         return;
     bool write_in_progress = !write_msgs.empty();
     write_msgs.push_back(std::move(bytes));
+    // anything sent counts as a sign of life, so the next heartbeat can wait
+    lastSent = std::chrono::steady_clock::now();
     if (!write_in_progress)
         do_write();
 }
@@ -332,17 +351,40 @@ uint64_t SoupBinConnection::get_next_seq(bool increment)
     return nextSeq++;
 }
 
-void SoupBinConnection::OnTimer(uint64_t)
+void SoupBinConnection::schedule_heartbeat()
 {
-    // send heartbeat
-    if (localIsServer)
+    // once closing, nothing more is sent, so waking up for a heartbeat would spin
+    if (heartbeatsStopped || closeAfterWrite || !skt.is_open())
+        return;
+    auto due = lastSent + heartbeatInterval;
+    if (idleTimeout.count() > 0)
+        due = std::min(due, lastReceived + idleTimeout);
+    heartbeatTimer.expires_at(due);
+    heartbeatTimer.async_wait(
+            boost::asio::bind_executor(strand, [this, self = keep_alive()](boost::system::error_code ec) {
+        // cancelled by close_socket() or stop_heartbeat()
+        if (ec != boost::asio::error::operation_aborted)
+            on_heartbeat_timer();
+    }));
+}
+
+void SoupBinConnection::on_heartbeat_timer()
+{
+    if (heartbeatsStopped || !skt.is_open())
+        return;
+    auto now = std::chrono::steady_clock::now();
+    if (idleTimeout.count() > 0 && now - lastReceived >= idleTimeout)
     {
-        soupbintcp::server_heartbeat hb;
-        send(hb.get_record_as_vec());
+        // the other side has gone quiet: treat the connection as lost
+        close_socket();
+        return;
     }
-    else
+    if (now - lastSent >= heartbeatInterval)
     {
-        soupbintcp::client_heartbeat hb;
-        send(hb.get_record_as_vec());
+        if (localIsServer)
+            queue_write(soupbintcp::server_heartbeat().get_record_as_vec());
+        else
+            queue_write(soupbintcp::client_heartbeat().get_record_as_vec());
     }
+    schedule_heartbeat();
 }

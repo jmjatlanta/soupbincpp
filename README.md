@@ -24,8 +24,8 @@ The protocol is defined in the
 | Replay of sequenced messages from a requested sequence number, with no gap or duplicate against live messages | ✅ Supported |
 | Requested sequence number 0, or past the end, starts with the next message | ✅ Supported |
 | Logout request and end of session | ✅ Supported |
-| Heartbeats every second | ⚠️ Sent every second even when other data was sent; the spec only needs one after a second of silence |
-| Disconnect when the other side goes quiet (the spec allows 15 s) | ❌ Not yet |
+| Heartbeat after one second with nothing sent | ✅ Supported (interval configurable) |
+| Close the connection after 15 s with nothing received | ✅ Supported (timeout configurable, or off) |
 | Alpha fields padded with spaces | ⚠️ Padded with NULs on send. The server trims both from login fields |
 | Bounded message store | ❌ The server keeps every sequenced message for replay, for the life of the session |
 
@@ -133,6 +133,8 @@ Things to know:
   constructor. The server replays everything from there, then carries on with live messages.
 - **Sequence numbers:** the base class does not track the session or sequence number from Login
   Accepted. Override `on_login_accepted` as above if your client needs them.
+- **Heartbeat timing:** call `set_heartbeat_timing(interval, idleTimeout)` from your connection's
+  constructor to change the 1 s heartbeat interval or the 15 s idle timeout.
 - **Ending a session:** `client.connection().logout()` from the client, or
   `server.end_session()` to send End of Session to every logged-in client.
 
@@ -141,8 +143,8 @@ Things to know:
 **Threading.** A server runs one I/O thread. Its own state (connections, stored messages, the next
 sequence number) is only touched on a server strand, and each connection has its own strand, so
 no locks are needed on the hot path. A client runs its own I/O thread. Public send methods can be
-called from any thread: they post work to the right strand. Each connection's heartbeat timer
-runs on a separate thread and only posts work.
+called from any thread: they post work to the right strand. Heartbeats and idle checks use an
+Asio timer on the connection's own strand, so they need no extra thread or lock.
 
 **Replay without gaps.** When a client logs in, the server queues the replay and subscribes the
 connection in one step on the server strand. A message sent at the same moment is ordered either
@@ -164,9 +166,9 @@ Field reads past the end of a short packet return empty values instead of readin
 
 ## Tests
 
-There are 28 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
+There are 31 GoogleTest cases plus the quickstart example. They cover packet encoding (byte
 order, truncation, short packets, oversized payloads) and end-to-end behaviour over real sockets:
-heartbeats, login checks, replay after a reconnect, logout, end of session, malformed input and
+heartbeats (and skipping them while data flows), idle timeouts on both sides, login checks, replay after a reconnect, logout, end of session, malformed input and
 shutdown while clients are connected.
 
 CI runs the suite with GCC and Clang in debug, release, TSan and ASan/UBSan builds, with warnings

@@ -215,8 +215,7 @@ class SoupBinServer
                 std::find_if(connections.begin(), connections.end(), [raw](const auto& c) { return c.get() == raw; });
         if (itr == connections.end())
             return;
-        // the timer thread only posts work, so waiting for it here cannot deadlock
-        (*itr)->stop_heartbeat();
+        // the connection cancelled its own heartbeat timer as it closed.
         // pending handlers hold their own references, the last one to finish frees the connection
         connections.erase(itr);
     }

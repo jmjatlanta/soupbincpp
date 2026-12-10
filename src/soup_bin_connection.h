@@ -1,13 +1,12 @@
 #pragma once
-#include "soup_bin_timer.h"
 #include "soupbintcp.h"
+#include <chrono>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <boost/asio.hpp>
@@ -52,13 +51,16 @@ using MessageRepeater = SoupBinConnectionOwner;
  * Threading: every socket operation and every on_* callback runs on this connection's strand.
  * The public send methods may be called from any thread; they post their work to the strand.
  *
+ * Heartbeats: a heartbeat goes out after one second with nothing sent, and the connection
+ * closes after fifteen seconds with nothing received (see set_heartbeat_timing()).
+ *
  * Lifetime: nothing runs until start() is called, and stop() must be called before a derived
- * class is destroyed, because both start threads that call virtual functions. SoupBinServer
+ * class is destroyed, because a client starts a thread that calls virtual functions. SoupBinServer
  * does this for the connections it accepts, and SoupBinClient does it for a client connection.
  * A server side connection is owned by a shared_ptr, and its pending handlers keep it alive,
  * so the server can drop it as soon as it closes.
 */
-class SoupBinConnection : public TimerListener, public std::enable_shared_from_this<SoupBinConnection>
+class SoupBinConnection : public std::enable_shared_from_this<SoupBinConnection>
 {
     public:
     enum class Status
@@ -91,21 +93,20 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     SoupBinConnection& operator=(const SoupBinConnection&) = delete;
 
     /****
-     * @brief begin connecting (client) or reading (server), and start the heartbeat timer.
+     * @brief begin connecting (client) or reading (server). Heartbeats start once connected.
      * Call once, after the object is fully constructed.
      */
     void start();
 
     /****
-     * @brief stop the heartbeat timer and the io thread (client), then close the socket.
+     * @brief stop the io thread (client), then close the socket.
      * Call before the most derived object is destroyed. Safe to call more than once.
      * For a server side connection, the server's io thread must already be stopped.
      */
     void stop();
 
     /****
-     * @brief stop sending heartbeats. Blocks until the timer thread has finished.
-     * Never call from OnTimer.
+     * @brief stop sending heartbeats and stop checking for an idle peer. Safe to call from any thread.
      */
     void stop_heartbeat();
 
@@ -163,12 +164,6 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     std::string get_session_id() const;
 
     /****
-     * @brief Called on the timer thread when the heartbeat timer expires
-     * @param msSince timer milliseconds since the start of the timer
-    */
-    virtual void OnTimer(uint64_t msSince) override;
-
-    /****
      * @brief close the connection. Safe to call from any thread.
      */
     void close();
@@ -193,6 +188,12 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     virtual void on_client_heartbeat(const soupbintcp::client_heartbeat&) {}
     virtual void on_end_of_session(const soupbintcp::end_of_session&) {}
     void set_session_id(const std::string& id);
+    /***
+     * Change the heartbeat timing. Call it from the derived class's constructor, before start().
+     * @param heartbeatInterval send a heartbeat after this long with nothing sent (default 1 s)
+     * @param idleTimeout close the connection after this long with nothing received (default 15 s), 0 never closes
+     */
+    void set_heartbeat_timing(std::chrono::milliseconds heartbeatInterval, std::chrono::milliseconds idleTimeout);
     void send(const std::vector<unsigned char>& bytes);
     /***
      * @returns a pointer that keeps this alive while a handler is pending, or nullptr
@@ -208,6 +209,8 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     void queue_write(std::vector<unsigned char> bytes);
     void send_then_close(std::vector<unsigned char> bytes);
     void close_socket();
+    void schedule_heartbeat();
+    void on_heartbeat_timer();
 
     protected:
     const std::string username;
@@ -230,8 +233,14 @@ class SoupBinConnection : public TimerListener, public std::enable_shared_from_t
     std::atomic<bool> closeReported = false;
     mutable std::mutex sessionIdMutex;
     std::string sessionId;
-    // declared last so it is destroyed before everything it uses
-    std::optional<Timer> heartbeatTimer; // fires off a heartbeat packet every second, created by start()
+    // heartbeat state, only touched on the strand (set_heartbeat_timing runs before start)
+    std::chrono::milliseconds heartbeatInterval{1000};
+    std::chrono::milliseconds idleTimeout{15000};
+    std::chrono::steady_clock::time_point lastSent;
+    std::chrono::steady_clock::time_point lastReceived;
+    bool heartbeatsStopped = false;
+    // wakes up when the next heartbeat or idle check is due, declared after the socket it shares an executor with
+    boost::asio::steady_timer heartbeatTimer{skt.get_executor()};
 };
 
 /***

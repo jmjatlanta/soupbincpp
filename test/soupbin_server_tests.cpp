@@ -113,33 +113,6 @@ class MySoupBinClient
     SoupBinClient<MyConnection> client;
 };
 
-TEST(SoupBinServerTests, timer)
-{
-    class MyClass : public TimerListener
-    {
-        public:
-        MyClass() : timer(this, 1000, Timer::get_time()) {}
-
-        virtual void OnTimer(uint64_t) override { numFires++; }
-        std::atomic<uint16_t> numFires = 0;
-        Timer timer;
-    };
-
-    MyClass myClass;
-    // check the timer, it should not have gone off
-    EXPECT_EQ(myClass.numFires, 0);
-    // wait for half of the timeout and then reset
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    EXPECT_EQ(myClass.numFires, 0);
-    myClass.timer.reset();
-    // now wait for the other half of the first timeout
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    EXPECT_EQ(myClass.numFires, 0);
-    // now wait for the other half of the second timeout (plus a little)
-    std::this_thread::sleep_for(std::chrono::milliseconds(510));
-    EXPECT_EQ(myClass.numFires, 1);
-}
-
 TEST(SoupBinServerTests, ServerStartStop)
 {
     MySoupBinServer server;
@@ -158,8 +131,7 @@ TEST(SoupBinServerTests, OneClient)
     EXPECT_EQ(server.GetNumServerHeartbeats(), 0);
     EXPECT_EQ(client.GetNumClientHeartbeats(), 0);
     EXPECT_EQ(client.GetNumServerHeartbeats(), 1);
-    // if the server sends data, it should not bother sending heartbeat requests
-    // the client always sends heartbeat requests
+    // see HeartbeatsOnlyWhenIdle for what happens when data is flowing
 }
 
 TEST(SoupBinServerTests, ServerReconnect)
@@ -396,4 +368,76 @@ TEST(SoupBinServerTests, EndOfSessionClosesClients)
     EXPECT_TRUE(wait_for([&]() { return client.client.connection().endOfSession.load(); }));
     EXPECT_TRUE(wait_for([&]() { return !client.client.connection().is_connected(); }));
     EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+}
+
+TEST(SoupBinServerTests, HeartbeatsOnlyWhenIdle)
+{
+    MySoupBinServer server;
+    MySoupBinClient client(server.Address(), "test1", "password");
+    ASSERT_TRUE(wait_for([&]() { return !client.GetSessionId().empty(); }));
+    uint32_t serverHeartbeatsBefore = client.GetNumServerHeartbeats();
+    uint32_t clientHeartbeatsBefore = server.GetNumClientHeartbeats();
+    // the server sends data more often than once a second, the client sends nothing
+    for (int i = 0; i < 12; ++i)
+    {
+        send_text(server, "Tick" + std::to_string(i));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    // so the server has no reason to send a heartbeat, while the client must keep sending them
+    EXPECT_EQ(client.GetNumServerHeartbeats(), serverHeartbeatsBefore);
+    EXPECT_GE(server.GetNumClientHeartbeats(), clientHeartbeatsBefore + 2);
+}
+
+/***
+ * A connection with short heartbeat timing, so idle tests run quickly
+ */
+class QuickTimeoutConnection : public MyConnection
+{
+    public:
+    QuickTimeoutConnection(boost::asio::ip::tcp::socket socket, SoupBinConnectionOwner* parent)
+            : MyConnection(std::move(socket), parent)
+    {
+        set_heartbeat_timing(std::chrono::milliseconds(100), std::chrono::milliseconds(500));
+    }
+    QuickTimeoutConnection(const std::string& url, const std::string& username, const std::string& password)
+            : MyConnection(url, username, password, "", 0)
+    {
+        set_heartbeat_timing(std::chrono::milliseconds(100), std::chrono::milliseconds(500));
+    }
+};
+
+TEST(SoupBinServerTests, ServerClosesIdleClient)
+{
+    SoupBinServer<QuickTimeoutConnection> server(0);
+    // log in, then never send anything again
+    soupbintcp::login_request login;
+    login.set_string(soupbintcp::login_request::USERNAME, "test1");
+    EXPECT_TRUE(server_disconnects_after(server.port(), login.get_record_as_vec()));
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 0; }));
+}
+
+TEST(SoupBinServerTests, ClientClosesIdleServer)
+{
+    // a server that accepts the connection and then never sends anything
+    boost::asio::io_context ctx;
+    boost::asio::ip::tcp::acceptor acceptor(ctx, boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v4(), 0));
+    boost::asio::ip::tcp::socket silent(ctx);
+    std::thread acceptThread([&]() { acceptor.accept(silent); });
+
+    SoupBinClient<QuickTimeoutConnection> client(
+            "127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()), "test1", "password");
+    acceptThread.join();
+    EXPECT_TRUE(wait_for([&]() { return client.connection().is_connected(); }));
+    EXPECT_TRUE(wait_for([&]() { return !client.connection().is_connected(); }, std::chrono::milliseconds(2000)));
+}
+
+TEST(SoupBinServerTests, HeartbeatsKeepIdleConnectionsOpen)
+{
+    SoupBinServer<QuickTimeoutConnection> server(0);
+    SoupBinClient<QuickTimeoutConnection> client("127.0.0.1:" + std::to_string(server.port()), "test1", "password");
+    EXPECT_TRUE(wait_for([&]() { return server.connection_count() == 1; }));
+    // several idle timeouts pass with no data, only heartbeats
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    EXPECT_TRUE(client.connection().is_connected());
+    EXPECT_EQ(server.connection_count(), 1u);
 }

@@ -35,7 +35,6 @@ endif()
 
 add_library(soupbincpp
     src/soup_bin_connection.cpp
-    src/soup_bin_timer.cpp
 )
 add_library(soupbincpp::soupbincpp ALIAS soupbincpp)
 
